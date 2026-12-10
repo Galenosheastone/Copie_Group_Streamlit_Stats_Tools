@@ -1,0 +1,1016 @@
+diff --git a/Copie_Group_Streamlit_Stats_Tools/copie_stats/design.py b/Copie_Group_Streamlit_Stats_Tools/copie_stats/design.py
+new file mode 100644
+index 0000000..9697c38
+--- /dev/null
++++ b/Copie_Group_Streamlit_Stats_Tools/copie_stats/design.py
+@@ -0,0 +1,77 @@
++"""Explicit biological units and exchangeability rules (no model/UI imports)."""
++import numpy as np
++import pandas as pd
++
++DESIGNS = {"Independent samples": "independent", "Grouped biological units": "grouped"}
++ASSUMPTIONS = {
++    "independent": "Rows must represent independent biological observations. Unique sample IDs alone do not establish independence. Labels are assumed exchangeable between training observations under the null.",
++    "grouped": "Biological units are independent; each unit has one class. Units stay together in every split. Under the null, whole-unit class labels must be exchangeable between units. Validation averages predictions within each unit and gives each unit equal weight. Paired conditions, longitudinal outcomes, and constrained randomization require a different validation scheme.",
++}
++PREPROCESSING_DISCLOSURE = (
++    "Validation refits the app's feature selector (RF page), standardization, PLS model, "
++    "and component tuning (PLS page) inside resampling. It cannot validate filtering, "
++    "imputation, normalization, batch correction, or feature selection performed before "
++    "upload, including preprocessing performed on this toolbox's separate processing page."
++)
++
++
++def validate_design(labels, units=None, design="independent"):
++    y = np.asarray(labels)
++    if design not in DESIGNS.values():
++        raise ValueError("Unknown experimental design.")
++    if pd.isna(y).any() or len(pd.unique(y)) < 2:
++        raise ValueError("At least two nonmissing classes are required.")
++    if design == "independent":
++        return np.arange(len(y))
++    if units is None or len(units) != len(y) or pd.isna(units).any():
++        raise ValueError("Select a biological-unit column with a nonmissing value for every row.")
++    units = np.asarray(units)
++    invalid = []
++    for unit in pd.unique(units):
++        values = y[units == unit]
++        if len(set(values)) != 1:
++            invalid.append(str(unit))
++    if invalid:
++        raise ValueError(f"Design requires one class per unit. Invalid units: {', '.join(invalid[:30])}" +
++                         (f" (and {len(invalid)-30} more)" if len(invalid) > 30 else ""))
++    return units
++
++
++def permute_labels(y, units, design, rng):
++    y, units = np.asarray(y), np.asarray(units)
++    validate_design(y, units, design)
++    if design == "independent":
++        return rng.permutation(y)
++    result = y.copy()
++    unique = pd.unique(units)
++    unit_labels = np.array([y[units == u][0] for u in unique])
++    shuffled = rng.permutation(unit_labels)
++    for unit, label in zip(unique, shuffled):
++        result[units == unit] = label
++    return result
++
++
++def aggregate_units(values, units):
++    """Average repeated predictions; unique units retain first-observed order."""
++    values, units = np.asarray(values, dtype=float), np.asarray(units)
++    return np.asarray([values[units == u].mean(axis=0) for u in pd.unique(units)])
++
++
++def q2_from_predictions(target, prediction, baseline):
++    """Pooled SSE across observations and response columns; fold-training null."""
++    target, prediction, baseline = [np.asarray(x, dtype=float) for x in (target, prediction, baseline)]
++    if target.shape != prediction.shape or target.shape != baseline.shape:
++        raise ValueError("Response, prediction and baseline shapes must match.")
++    denominator = np.square(target-baseline).sum()
++    if denominator <= 0 or not all(np.isfinite(a).all() for a in (target,prediction,baseline)):
++        return np.nan
++    return float(1 - np.square(target-prediction).sum()/denominator)
++
++
++def permutation_pvalue(observed, shuffled):
++    values = np.asarray(shuffled, dtype=float)
++    if not len(values):
++        return np.nan
++    if not np.isfinite(observed) or not np.isfinite(values).all():
++        raise ValueError("Permutation inference requires finite observed and shuffled statistics.")
++    return float((np.count_nonzero(values >= observed)+1)/(len(values)+1))
+diff --git a/Copie_Group_Streamlit_Stats_Tools/copie_stats/modeling.py b/Copie_Group_Streamlit_Stats_Tools/copie_stats/modeling.py
+new file mode 100644
+index 0000000..106a797
+--- /dev/null
++++ b/Copie_Group_Streamlit_Stats_Tools/copie_stats/modeling.py
+@@ -0,0 +1,222 @@
++"""Training-only selection/tuning and design-aware out-of-sample PLS validation."""
++from dataclasses import dataclass
++import numpy as np
++import pandas as pd
++from sklearn.cross_decomposition import PLSRegression
++from sklearn.ensemble import RandomForestClassifier
++from sklearn.feature_selection import SelectFromModel
++from sklearn.metrics import accuracy_score, confusion_matrix, classification_report, r2_score
++from sklearn.model_selection import train_test_split, StratifiedKFold
++from sklearn.preprocessing import StandardScaler
++from .design import validate_design, permute_labels, q2_from_predictions, permutation_pvalue, aggregate_units
++
++
++def encode_response(y, n_classes):
++    y = np.asarray(y, dtype=int)
++    return y.reshape(-1,1).astype(float) if n_classes == 2 else np.eye(n_classes)[y]
++
++
++def decode_response(prediction):
++    pred = np.asarray(prediction)
++    return (pred.ravel() > .5).astype(int) if pred.shape[1] == 1 else pred.argmax(axis=1)
++
++
++def _unit_rows(y, units, design):
++    unique = pd.unique(units)
++    strata = np.array([y[units == u][0] for u in unique])
++    return unique, strata
++
++
++def holdout_indices(y, units, design, test_size, seed):
++    unique, strata = _unit_rows(y,units,design)
++    try:
++        train_units, test_units = train_test_split(unique, test_size=test_size, stratify=strata,
++                                                   random_state=seed)
++    except ValueError as exc:
++        raise ValueError(f"Cannot create the requested biological-unit holdout: {exc}") from exc
++    train = np.concatenate([np.flatnonzero(units == u) for u in train_units])
++    test = np.concatenate([np.flatnonzero(units == u) for u in test_units])
++    if set(y[train]) != set(y) or set(y[test]) != set(y):
++        raise ValueError("Every class must occur in both training and held-out observations.")
++    return train, test
++
++
++def cv_indices(y, units, design, seed, max_folds=5):
++    unique, strata = _unit_rows(y,units,design)
++    folds = min(max_folds, pd.Series(strata).value_counts().min())
++    folds = int(folds)
++    if folds < 2:
++        raise ValueError("Validation needs at least two training biological units per class in every resampling level.")
++    splitter = StratifiedKFold(folds,shuffle=True,random_state=seed)
++    return [(np.flatnonzero(np.isin(units,unique[a])), np.flatnonzero(np.isin(units,unique[b])))
++            for a,b in splitter.split(unique,strata)]
++
++
++@dataclass
++class ObservedModel:
++    feature_names: list
++    selected_names: list
++    scaler: object
++    pls: object
++    rf: object = None
++    selector: object = None
++
++    def selected(self, frame):
++        # Explicit name-based reordering is also used for subsequent predictions.
++        values = frame.loc[:,self.feature_names]
++        return self.selector.transform(values) if self.selector is not None else values.to_numpy(dtype=float)
++
++    def predict(self, frame):
++        return np.asarray(self.pls.predict(self.scaler.transform(self.selected(frame)))).reshape(len(frame),-1)
++
++    def scores(self, frame):
++        return self.pls.transform(self.scaler.transform(self.selected(frame)))
++
++
++def fit_model(X,y,n_classes,kind,seed,trees=500,components=2):
++    rf = selector = None
++    selected = X.to_numpy(dtype=float)
++    names = list(X.columns)
++    if kind == "rf":
++        rf = RandomForestClassifier(n_estimators=trees,random_state=seed,n_jobs=1).fit(X,y)
++        if not np.any(rf.feature_importances_ > 0):
++            raise ValueError("RF found no informative features in a training fold.")
++        selector = SelectFromModel(rf,prefit=True,threshold="mean").fit(X,y)
++        selected = selector.transform(X)
++        names = list(X.columns[selector.get_support()])
++    scaler = StandardScaler().fit(selected)
++    scaled = scaler.transform(selected)
++    feasible = min(len(X)-1,selected.shape[1],np.linalg.matrix_rank(scaled))
++    if feasible < 1:
++        raise ValueError("No varying predictor remains in a training fold.")
++    count = min(int(components),int(feasible))
++    # Standardize X exactly once. Nominal response columns are not ordinal targets.
++    pls = PLSRegression(n_components=count,scale=False).fit(scaled,encode_response(y,n_classes))
++    return ObservedModel(list(X.columns),names,scaler,pls,rf,selector)
++
++
++def tune_components(X,y,units,design,n_classes,seed,max_components):
++    folds = cv_indices(y,units,design,seed)
++    ranks = [np.linalg.matrix_rank(StandardScaler().fit_transform(X.iloc[a])) for a,_ in folds]
++    upper = int(min(max_components,min(ranks),min(len(a)-1 for a,_ in folds),X.shape[1]))
++    if upper < 1:
++        raise ValueError("Component tuning has no feasible nonconstant predictor.")
++    target = encode_response(y,n_classes)
++    candidates = []
++    for n in range(1,upper+1):
++        pred, null = np.empty_like(target),np.empty_like(target)
++        for train,valid in folds:
++            model = fit_model(X.iloc[train],y[train],n_classes,"pls",seed,components=n)
++            pred[valid] = model.predict(X.iloc[valid])
++            null[valid] = aggregate_units(encode_response(y[train],n_classes), units[train]).mean(axis=0)
++        candidates.append({"Components":n,"Inner-CV Q²":q2_from_predictions(
++            aggregate_units(target,units), aggregate_units(pred,units), aggregate_units(null,units))})
++    table = pd.DataFrame(candidates)
++    if not np.isfinite(table["Inner-CV Q²"]).all():
++        raise ValueError("Component tuning produced a nonfinite validation statistic.")
++    best = table["Inner-CV Q²"].max()
++    selected = int(table.loc[table["Inner-CV Q²"] >= best-1e-12,"Components"].iloc[0])
++    return selected,table
++
++
++def cross_validate(X,y,units,design,n_classes,kind,seed,trees=500,max_components=8):
++    target = encode_response(y,n_classes)
++    pred, null = np.empty_like(target),np.empty_like(target)
++    folds = cv_indices(y,units,design,seed)
++    details = []
++    for index,(train,valid) in enumerate(folds):
++        count = 2
++        if kind == "pls":
++            count,_ = tune_components(X.iloc[train],y[train],units[train],design,n_classes,
++                                      seed+index+101,max_components)
++        model = fit_model(X.iloc[train],y[train],n_classes,kind,seed+index+101,trees,count)
++        pred[valid] = model.predict(X.iloc[valid])
++        null[valid] = aggregate_units(encode_response(y[train],n_classes), units[train]).mean(axis=0)
++        details.append({"train":train,"validation":valid,"features":model.selected_names,
++                        "components":model.pls.n_components})
++    evaluation = {"units":pd.unique(units), "target":aggregate_units(target,units),
++                  "prediction":aggregate_units(pred,units), "baseline":aggregate_units(null,units)}
++    return {"q2":q2_from_predictions(evaluation["target"],evaluation["prediction"],evaluation["baseline"]),
++            "prediction":pred,"baseline":null,"folds":details,"evaluation":evaluation}
++
++
++def vip_table(model):
++    t,w,q = model.pls.x_scores_,model.pls.x_weights_,model.pls.y_loadings_
++    contribution = np.diag(t.T@t@q.T@q)
++    norms = np.linalg.norm(w,axis=0)
++    weights = np.divide(w,norms,out=np.zeros_like(w),where=norms>0)
++    vip = np.sqrt(len(w)*(weights**2@contribution)/contribution.sum()) if contribution.sum()>0 else np.full(len(w),np.nan)
++    return pd.DataFrame({"Feature":model.selected_names,"VIP":vip}).sort_values("VIP",ascending=False)
++
++
++def run_analysis(data,id_col,label_col,feature_cols,*,kind="rf",design="independent",unit_col=None,
++                 test_size=.2,trees=500,n_perm=1000,seed=42,max_components=8):
++    if kind not in ("rf","pls"):
++        raise ValueError("Unknown model kind.")
++    if id_col == label_col or data.columns.duplicated().any():
++        raise ValueError("Sample-ID, class, and feature columns must be distinct.")
++    if int(n_perm) != n_perm or n_perm < 0:
++        raise ValueError("Permutation count must be a nonnegative integer.")
++    if not feature_cols or len(set(feature_cols)) != len(feature_cols):
++        raise ValueError("Select at least one distinct numeric feature.")
++    if {id_col,label_col,unit_col}.intersection(feature_cols):
++        raise ValueError("Identifiers, response, and biological units cannot be predictor features.")
++    if data[id_col].isna().any() or data[label_col].isna().any():
++        raise ValueError("Sample IDs and class labels must not be missing.")
++    if design == "independent" and data[id_col].duplicated().any():
++        raise ValueError("Repeated sample IDs require an explicit biological-unit design or corrected identifiers.")
++    X = data.loc[:,feature_cols].apply(pd.to_numeric,errors="coerce").astype(float)
++    if not np.isfinite(X.to_numpy()).all():
++        bad = list(X.columns[~np.isfinite(X.to_numpy()).all(axis=0)])
++        raise ValueError("Model inputs must be finite numeric values. Affected features: " + ", ".join(map(str,bad)))
++    if design != "independent" and (unit_col is None or unit_col == label_col):
++        raise ValueError("Select an explicit biological-unit column distinct from the class label.")
++    y,classes = pd.factorize(data[label_col].astype(str),sort=False)
++    k = len(classes)
++    units = validate_design(y,None if unit_col is None else data[unit_col].to_numpy(),design)
++    train,test = holdout_indices(y,units,design,test_size,seed)
++    Xtr,Xte,ytr,yte = X.iloc[train],X.iloc[test],y[train],y[test]
++    utr = units[train]
++    cv = cross_validate(Xtr,ytr,utr,design,k,kind,seed,trees,max_components)
++    component_table = pd.DataFrame()
++    components = 2
++    if kind == "pls":
++        components,component_table = tune_components(Xtr,ytr,utr,design,k,seed,max_components)
++    observed = fit_model(Xtr,ytr,k,kind,seed,trees,components)
++    train_pred,test_pred = observed.predict(Xtr),observed.predict(Xte)
++    scores = observed.scores(Xte)
++    evaluation = {}
++    for subset, ys, ps, us in (("train",ytr,train_pred,utr),("test",yte,test_pred,units[test])):
++        evaluation[subset] = {"units":pd.unique(us), "target":aggregate_units(encode_response(ys,k),us),
++                              "prediction":aggregate_units(ps,us),
++                              "labels":np.asarray([ys[us == u][0] for u in pd.unique(us)])}
++    etr, ete = evaluation["train"], evaluation["test"]
++    labels = decode_response(ete["prediction"])
++    permutation_scores = []
++    rng = np.random.default_rng(seed)
++    for _ in range(int(n_perm)):
++        shuffled = permute_labels(ytr,utr,design,rng)
++        shuffled_cv = cross_validate(Xtr,shuffled,utr,design,k,kind,seed,trees,max_components)
++        permutation_scores.append(shuffled_cv["q2"])
++    return {
++        "model":observed,"classes":list(classes),"train_indices":train,"test_indices":test,
++        "train_units":utr,"test_units":units[test],"y_train":ytr,"y_test":yte,
++        "target_train":encode_response(ytr,k),"target_test":encode_response(yte,k),
++        "prediction_train":train_pred,"prediction_test":test_pred,"scores_test":scores,
++        "evaluation_train":etr,"evaluation_test":ete,
++        "scores_train":observed.scores(Xtr),"cv":cv,"q2":cv["q2"],
++        "r2_train":r2_score(etr["target"],etr["prediction"],multioutput="variance_weighted",force_finite=False),
++        "r2_test":r2_score(ete["target"],ete["prediction"],multioutput="variance_weighted",force_finite=False),
++        "accuracy":accuracy_score(ete["labels"],labels),"train_accuracy":accuracy_score(etr["labels"],decode_response(etr["prediction"])),
++        "confusion":confusion_matrix(ete["labels"],labels,labels=np.arange(k)),
++        "report":classification_report(ete["labels"],labels,labels=np.arange(k),target_names=list(classes),zero_division=0),
++        "vip":vip_table(observed),"component_table":component_table,
++        "permutation_scores":np.asarray(permutation_scores),"permutation_p":permutation_pvalue(cv["q2"],permutation_scores),
++        "parameters":{"kind":kind,"design":design,"unit_column":unit_col,"id_column":id_col,"label_column":label_col,
++                      "features":list(feature_cols),"test_size":test_size,"trees":trees,"permutations":n_perm,
++                      "seed":seed,"max_components":max_components,"actual_components":observed.pls.n_components,
++                      "response_encoding":"binary 0/1; nominal multiclass one-hot, classes in first-observed order",
++                      "q2_baseline":"fold-training mean response over biological units; pooled SSE over units and response columns",
++                      "metric_unit":"biological unit; repeated continuous predictions averaged before scoring",
++                      "folds":len(cv["folds"])}
++    }
+diff --git a/Copie_Group_Streamlit_Stats_Tools/copie_stats/model_ui.py b/Copie_Group_Streamlit_Stats_Tools/copie_stats/model_ui.py
+new file mode 100644
+index 0000000..0373573
+--- /dev/null
++++ b/Copie_Group_Streamlit_Stats_Tools/copie_stats/model_ui.py
+@@ -0,0 +1,207 @@
++"""Shared session-local controls and rendering for the two PLS pages."""
++import hashlib
++import io
++import json
++import zipfile
++import numpy as np
++import pandas as pd
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import seaborn as sns
++import streamlit as st
++from matplotlib.patches import Ellipse
++from scipy.stats import chi2
++from sklearn.metrics import roc_curve, auc
++from .design import DESIGNS, ASSUMPTIONS, PREPROCESSING_DISCLOSURE
++from .modeling import run_analysis
++
++
++def analysis_page(kind):
++    prefix = "rf_pls" if kind == "rf" else "pls"
++    title = "Random-Forest-guided PLS-DA" if kind == "rf" else "PLS-DA"
++    st.title(title)
++    st.caption(PREPROCESSING_DISCLOSURE)
++    upload = st.file_uploader("Upload tidy-wide CSV",type="csv",key=f"{prefix}.upload")
++    if upload is None:
++        st.info("Upload a CSV to begin."); return
++    content = upload.getvalue()
++    try:
++        data = pd.read_csv(io.BytesIO(content))
++    except (ValueError,pd.errors.ParserError) as exc:
++        st.error(str(exc)); return
++    if data.shape[1] < 3 or data.columns.duplicated().any():
++        st.error("CSV needs distinct sample-ID, class, and feature columns."); return
++    st.dataframe(data.head())
++    id_col = st.selectbox("Sample-ID column",list(data.columns),index=0,key=f"{prefix}.id")
++    label_col = st.selectbox("Class-label column",list(data.columns),index=1,key=f"{prefix}.label")
++    if id_col == label_col:
++        st.error("Sample-ID and class columns must be distinct."); return
++    design_label = st.selectbox("Experimental design",list(DESIGNS),key=f"{prefix}.design")
++    design = DESIGNS[design_label]
++    unit_col = None
++    if design != "independent":
++        unit_col = st.selectbox("Biological-unit column",[c for c in data if c != label_col],index=None,
++                               placeholder="Select the subject/biological-unit identifier",key=f"{prefix}.unit")
++    st.info(ASSUMPTIONS[design])
++    candidates = [c for c in data if c not in (id_col,label_col,unit_col)]
++    features = st.multiselect("Predictor features",candidates,default=candidates,key=f"{prefix}.features.{unit_col}")
++    with st.form(f"{prefix}.settings"):
++        test_size = st.slider("Test-set proportion",.1,.5,.2 if kind == "rf" else .3,.05)
++        seed = st.number_input("Random seed",0,9999,42 if kind == "rf" else 6)
++        trees = st.number_input("Random-Forest trees",50,1000,500,50) if kind == "rf" else 500
++        max_components = st.number_input("Maximum components to tune",1,10,8) if kind == "pls" else 2
++        n_perm = st.number_input("Permutation iterations",0,5000,1000,10,
++                                help="Zero skips permutation inference; small counts have coarse p-value resolution. Every shuffle refits validation, selection, and any tuning.")
++        run = st.form_submit_button("Run RF-gPLSDA" if kind == "rf" else "Run PLS-DA")
++    config = dict(kind=kind,design=design,unit_col=unit_col,test_size=test_size,trees=int(trees),
++                  n_perm=int(n_perm),seed=int(seed),max_components=int(max_components))
++    signature = hashlib.sha256(content + json.dumps([id_col,label_col,features,config],sort_keys=True).encode()).hexdigest()
++    if run:
++        st.session_state.pop(f"{prefix}.result",None)
++        try:
++            with st.spinner("Fitting and validating the submitted workflow…"):
++                result = run_analysis(data,id_col,label_col,features,**config)
++            st.session_state[f"{prefix}.result"] = result
++            st.session_state[f"{prefix}.signature"] = signature
++        except ValueError as exc:
++            st.error(str(exc)); return
++    if st.session_state.get(f"{prefix}.signature") != signature or f"{prefix}.result" not in st.session_state:
++        st.info("Submit these data and settings to calculate results."); return
++    result = st.session_state[f"{prefix}.result"]
++    render_results(result,data,id_col,label_col,prefix)
++
++
++def render_results(result,data,id_col,label_col,prefix):
++    classes = result["classes"]
++    base = sns.color_palette("tab10",len(classes)).as_hex()
++    colors = {i:st.sidebar.color_picker(str(c),base[i],key=f"{prefix}.color.{i}") for i,c in enumerate(classes)}
++    vip_cut = st.sidebar.slider("VIP cutoff",0.,3.,.8,.1,key=f"{prefix}.vip")
++    show_ci = st.sidebar.checkbox("Show descriptive 95% score regions",False,key=f"{prefix}.ci")
++    ci_opacity = st.sidebar.slider("Score region opacity",.05,.5,.15,.05,key=f"{prefix}.ci_opacity")
++    assets = {}
++
++    def show(fig,name):
++        try:
++            st.pyplot(fig)
++            buf = io.BytesIO(); fig.savefig(buf,format="png",dpi=200,bbox_inches="tight")
++            assets[name] = buf.getvalue()
++        finally:
++            plt.close(fig)
++
++    st.subheader("Model performance")
++    st.dataframe(pd.DataFrame({"Metric":["Fitted training R²","Held-out R² (true encoded responses)",
++                          "Training out-of-fold Q²","Training accuracy","Held-out accuracy","Permutation p-value (Q²)"],
++                    "Value":[result["r2_train"],result["r2_test"],result["q2"],result["train_accuracy"],result["accuracy"],result["permutation_p"]]}),hide_index=True)
++    st.caption(f"Binary response: 0/1; multiclass: one-hot. Class order: {classes}. "
++               f"Q² uses {len(result['cv']['folds'])} training folds and 1 − pooled prediction SSE / pooled null SSE. "
++               "The null prediction is each fold's training-response mean across biological units; sums pool units and response columns. "
++               "Repeated predictions are averaged per unit before all validation metrics. Score plots retain individual measurements. "
++               "R² uses the corresponding evaluated set's mean and variance-weighted response aggregation. The holdout is excluded from tuning and permutation inference.")
++    st.code(result["report"])
++    if not result["component_table"].empty:
++        st.subheader("Component tuning on the training set")
++        st.dataframe(result["component_table"],hide_index=True)
++        st.caption("These inner-CV values choose the final fit. Predictive Q² above uses a separate outer training CV loop with tuning repeated inside each fold.")
++    if result["model"].rf is not None:
++        importance = pd.Series(result["model"].rf.feature_importances_,index=result["model"].feature_names).sort_values().tail(30)
++        fig,ax = plt.subplots(figsize=(7,8)); importance.plot.barh(ax=ax)
++        ax.set_title("Observed training RF feature importance"); show(fig,"rf_importance.png")
++    for subset in ("train","test"):
++        scores = result[f"scores_{subset}"]
++        labels = result[f"y_{subset}"]
++        fig,ax = plt.subplots(figsize=(7,5))
++        for i,name in enumerate(classes):
++            mask = labels == i
++            second = scores[mask,1] if scores.shape[1] > 1 else np.zeros(mask.sum())
++            ax.scatter(scores[mask,0],second,label=name,color=colors[i],alpha=.8)
++            if show_ci and scores.shape[1] > 1 and mask.sum() >= 3:
++                points = scores[mask,:2]
++                covariance = np.cov(points,rowvar=False)
++                eigenvalues,eigenvectors = np.linalg.eigh(covariance)
++                if np.isfinite(eigenvalues).all() and (eigenvalues>0).all():
++                    order = np.argsort(eigenvalues)[::-1]
++                    eigenvalues,eigenvectors = eigenvalues[order],eigenvectors[:,order]
++                    widths = 2*np.sqrt(eigenvalues*chi2.ppf(.95,2))
++                    angle = np.degrees(np.arctan2(eigenvectors[1,0],eigenvectors[0,0]))
++                    ax.add_patch(Ellipse(points.mean(axis=0),widths[0],widths[1],angle=angle,
++                                         facecolor=colors[i],edgecolor=colors[i],alpha=ci_opacity))
++        ax.set_xlabel("PLS 1")
++        ax.set_ylabel("PLS 2" if scores.shape[1] > 1 else "One-component model (no second score)")
++        ax.set_title("Observed model — " + ("training scores" if subset == "train" else "held-out scores"))
++        if scores.shape[1] == 1:
++            ax.set_yticks([])
++        ax.legend(); show(fig,f"scores_{subset}.png")
++        if scores.shape[1] >= 3:
++            import plotly.express as px
++            frame = pd.DataFrame(scores[:,:3],columns=["PLS1","PLS2","PLS3"])
++            frame["Class"] = [classes[i] for i in labels]
++            plot = px.scatter_3d(frame,x="PLS1",y="PLS2",z="PLS3",color="Class",
++                                 color_discrete_map={name:colors[i] for i,name in enumerate(classes)})
++            st.plotly_chart(plot)
++            assets[f"scores_{subset}_interactive.html"] = plot.to_html(include_plotlyjs=True).encode()
++    vip = result["vip"]
++    st.subheader("Variable importance in the observed PLS fit")
++    st.dataframe(vip,hide_index=True)
++    selected = vip.loc[vip.VIP >= vip_cut].head(30).sort_values("VIP")
++    if not selected.empty:
++        fig,(ax,hm) = plt.subplots(1,2,figsize=(12,7),gridspec_kw={"width_ratios":[3,2]})
++        ax.hlines(selected.Feature,0,selected.VIP); ax.scatter(selected.VIP,selected.Feature)
++        ax.set_xlabel("VIP"); ax.set_title(f"VIP ≥ {vip_cut} (up to 30)")
++        means = data.groupby(label_col,sort=False)[list(selected.Feature)].mean().T
++        sns.heatmap(means,cmap="viridis",ax=hm)
++        hm.set_title("Descriptive uploaded group means")
++        fig.tight_layout(); show(fig,"vip_heatmap.png")
++    else:
++        st.info("No selected feature meets this display-only VIP cutoff.")
++    fig,ax = plt.subplots(figsize=(5,4))
++    sns.heatmap(result["confusion"],annot=True,fmt="d",xticklabels=classes,yticklabels=classes,ax=ax)
++    ax.set_xlabel("Predicted"); ax.set_ylabel("Actual"); show(fig,"confusion.png")
++    fig,ax = plt.subplots(figsize=(6,5))
++    y,pred = result["evaluation_test"]["labels"],result["evaluation_test"]["prediction"]
++    for i in ([1] if len(classes)==2 else range(len(classes))):
++        binary = (y == i).astype(int)
++        if len(np.unique(binary)) < 2:
++            continue
++        score = pred[:,0] if len(classes)==2 else pred[:,i]
++        fpr,tpr,_ = roc_curve(binary,score)
++        ax.plot(fpr,tpr,label=f"{classes[i]}: AUC {auc(fpr,tpr):.3f}")
++    ax.plot([0,1],[0,1],"--",color="gray"); ax.legend(); ax.set_xlabel("False positive rate"); ax.set_ylabel("True positive rate")
++    ax.set_title("Held-out ROC (PLS response scores)"); show(fig,"roc.png")
++    if len(result["permutation_scores"]):
++        fig,ax = plt.subplots(figsize=(7,4))
++        ax.hist(result["permutation_scores"],bins=min(30,max(1,len(result["permutation_scores"]))))
++        ax.axvline(result["q2"],color="red",label=f"Observed Q²; p={result['permutation_p']:.4g}")
++        ax.set_xlabel("Training out-of-fold Q²"); ax.legend(); show(fig,"permutation_q2.png")
++    else:
++        st.info("Permutation inference was skipped (zero iterations).")
++    assets["vip.csv"] = vip.to_csv(index=False).encode()
++    assets["parameters.json"] = json.dumps(result["parameters"],indent=2).encode()
++    assets["metrics.txt"] = (f"Training R2: {result['r2_train']}\nHeld-out R2: {result['r2_test']}\n"
++                             f"Training Q2: {result['q2']}\nPermutation p: {result['permutation_p']}\n\n" + result["report"] +
++                             "\n" + ASSUMPTIONS[result["parameters"]["design"]] + "\n" + PREPROCESSING_DISCLOSURE).encode()
++    assets["confusion.csv"] = pd.DataFrame(result["confusion"],index=classes,columns=classes).to_csv().encode()
++    for subset in ("train","test"):
++        frame = pd.DataFrame(result[f"prediction_{subset}"],columns=["response_1"] if len(classes)==2 else [str(c) for c in classes])
++        frame.insert(0,"SampleID",data.iloc[result[f"{subset}_indices"]][id_col].to_numpy())
++        frame.insert(1,"Actual class",[classes[i] for i in result[f"y_{subset}"]])
++        assets[f"predictions_{subset}.csv"] = frame.to_csv(index=False).encode()
++        scores = pd.DataFrame(result[f"scores_{subset}"],columns=[f"PLS{i+1}" for i in range(result[f"scores_{subset}"].shape[1])])
++        scores.insert(0,"SampleID",frame.SampleID)
++        assets[f"scores_{subset}.csv"] = scores.to_csv(index=False).encode()
++        evaluated = result[f"evaluation_{subset}"]
++        unit_frame = pd.DataFrame(evaluated["prediction"], columns=["response_1"] if len(classes)==2 else [str(c) for c in classes])
++        unit_frame.insert(0,"Biological unit",evaluated["units"])
++        unit_frame.insert(1,"Actual class",[classes[i] for i in evaluated["labels"]])
++        assets[f"evaluated_predictions_{subset}.csv"] = unit_frame.to_csv(index=False).encode()
++    cv = result["cv"]["evaluation"]
++    cv_frame = pd.DataFrame({"Biological unit":cv["units"]})
++    for i in range(cv["target"].shape[1]):
++        for field in ("target","prediction","baseline"):
++            cv_frame[f"{field}_{i+1}"] = cv[field][:,i]
++    assets["out_of_fold_predictions.csv"] = cv_frame.to_csv(index=False).encode()
++    assets["permutation_q2.csv"] = pd.Series(result["permutation_scores"],name="Q2").to_csv(index=False).encode()
++    buf = io.BytesIO()
++    with zipfile.ZipFile(buf,"w",compression=zipfile.ZIP_DEFLATED) as archive:
++        for name,content in assets.items(): archive.writestr(name,content)
++    st.download_button("Download results ZIP",buf.getvalue(),f"{prefix}_results.zip","application/zip")
+diff --git a/Copie_Group_Streamlit_Stats_Tools/pages/6_RF-gPLSDA_v1.1.py b/Copie_Group_Streamlit_Stats_Tools/pages/6_RF-gPLSDA_v1.1.py
+index 77ad399..1bb2720 100644
+--- a/Copie_Group_Streamlit_Stats_Tools/pages/6_RF-gPLSDA_v1.1.py
++++ b/Copie_Group_Streamlit_Stats_Tools/pages/6_RF-gPLSDA_v1.1.py
+@@ -1,333 +1,8 @@
+ #!/usr/bin/env python3
+-# -*- coding: utf-8 -*-
+-"""
+-Created on Mon May 19 14:48:34 2025
+-
+-@author: Galen O'Shea-Stone
+-'
+-Streamlit App – Random-Forest-guided PLS-DA (RF-gPLSDA)
+-
+-v1.1  (May 19 2025)
+-• adds Streamlit caching
+-• handles any number of classes (≥ 2)
+-"""
+-
+-from __future__ import annotations
+-import io, zipfile, math, hashlib
+-from datetime import datetime
+-from pathlib import Path
+-
+-import numpy as np
+-import pandas as pd
+-import matplotlib.pyplot as plt
+-import seaborn as sns
++"""RF-guided PLS-DA: observed fit, nested feature selection, and unit-aware validation."""
+ import streamlit as st
++from copie_stats.model_ui import analysis_page
++from copie_stats.modeling import run_analysis
+ 
+-from sklearn.preprocessing   import LabelEncoder, LabelBinarizer, StandardScaler
+-from sklearn.model_selection import train_test_split, cross_val_predict
+-from sklearn.metrics         import (accuracy_score, classification_report,
+-                                     confusion_matrix, roc_curve, auc, r2_score)
+-from sklearn.ensemble        import RandomForestClassifier
+-from sklearn.feature_selection import SelectFromModel
+-from sklearn.cross_decomposition import PLSRegression
+-from sklearn.pipeline        import make_pipeline
+-from sklearn.utils           import shuffle
+-
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Streamlit config
+-# ──────────────────────────────────────────────────────────────────────────────
+-st.set_page_config(page_title="RF-gPLSDA", layout="wide")
+-sns.set_style("whitegrid")
+-
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Helpers
+-# ──────────────────────────────────────────────────────────────────────────────
+-def vip_scores(pls_model, x_scaled: np.ndarray) -> np.ndarray:
+-    t, w, q = pls_model.x_scores_, pls_model.x_weights_, pls_model.y_loadings_
+-    p, h    = w.shape
+-    s       = np.diag(t.T @ t @ q.T @ q).reshape(h, -1)
+-    total_s = s.sum()
+-    vips    = np.sqrt(p * ((w / np.linalg.norm(w, axis=0))**2 @ s).ravel() / total_s)
+-    return vips
+-
+-
+-def fig_to_buf(fig) -> io.BytesIO:
+-    buf = io.BytesIO()
+-    fig.savefig(buf, format="png", dpi=300, bbox_inches="tight")
+-    buf.seek(0)
+-    return buf
+-
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Sidebar – settings
+-# ──────────────────────────────────────────────────────────────────────────────
+-with st.sidebar:
+-    st.header("Hyper-parameters")
+-    test_size    = st.slider("Test-set proportion", 0.1, 0.5, 0.20, 0.05)
+-    n_trees      = st.number_input("Random-Forest trees", 50, 1000, 500, 50)
+-    vip_cut      = st.slider("VIP cutoff", 0.1, 2.0, 0.8, 0.1)
+-    n_permut     = st.number_input("Permutation iterations", 100, 5000, 1000, 100)
+-    seed         = st.number_input("Random seed", 0, 9999, 42, 1)
+-    st.markdown("---")
+-    st.caption("Multi-class ROC = one-vs-rest curves • Q² = 5-fold variance-"
+-               "weighted average")
+-
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Data upload
+-# ──────────────────────────────────────────────────────────────────────────────
+-# ──────────  MAIN UI  ──────────
+-st.title("Random-Forest-guided PLS-DA (RF-gPLSDA)")
+-
+-# ✨ NEW: overview for users  ─────────────────────────────────────────────
+-with st.expander("ℹ️ About this analysis / outputs", expanded=True):
+-    st.markdown("""
+-**What this app does**
+-
+-1. **Random-Forest feature selection**  
+-   • Trains a Random Forest on your class labels to rank metabolite importance.  
+-   • Keeps only the most informative features (based on built-in threshold).
+-
+-2. **PLS-DA on selected features**  
+-   • Fits a Partial Least Squares–Discriminant Analysis model (2 components).  
+-   • Works for **binary or multi-class** data; multi-class handled one-vs-rest.  
+-   • Generates scores plot to visualise class separation.
+-
+-3. **Metrics & validation**  
+-   * Accuracy, R² (train/test), Q² (5-fold), permutation-test *p*-value  
+-   * Confusion matrix & ROC curves (macro & per-class AUCs)
+-
+-4. **Variable-importance outputs**  
+-   * VIP scores table (downloadable CSV)  
+-   * VIP lollipop plot + heat-map of group means
+-
+-**Files you can download**
+-
+-*   `*_vip_table_YYYYMMDD.csv` – all VIP scores  
+-*   `*_metrics_YYYYMMDD.txt` – classification report  
+-*   `*_params_YYYYMMDD.txt` – run parameters for reproducibility  
+-*   `*_confusion_YYYYMMDD.csv` – confusion-matrix counts  
+-*   PNGs of every figure
+-
+-Change any sidebar parameter and the cached analysis will refresh automatically.
+-    """)
+-# ────────────────────────────────────────────────────────────────────────
+-
+-up = st.file_uploader("Upload tidy-wide CSV", ["csv"])
+-if up is None:
+-    st.stop()
+-
+-@st.cache_data(show_spinner="Loading CSV…")
+-def load_data(file: io.BytesIO) -> pd.DataFrame:
+-    return pd.read_csv(file)
+-
+-df = load_data(up)
+-st.subheader("Preview"); st.dataframe(df.head(), use_container_width=True)
+-
+-cols        = df.columns.tolist()
+-id_col      = st.selectbox("Sample-ID column", cols, index=0)
+-label_col   = st.selectbox("Class-label column", cols, index=1)
+-feature_cols = [c for c in cols if c not in (id_col, label_col)]
+-st.markdown(f"**Detected {len(feature_cols)} features**")
+-
+-if not st.button("🔬 Run RF-gPLSDA"):
+-    st.stop()
+-
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Heavy analysis (block cached)
+-# ──────────────────────────────────────────────────────────────────────────────
+-@st.cache_resource(show_spinner="Training models…")
+-def run_analysis(data: pd.DataFrame,
+-                 id_c: str, y_c: str, x_c: list[str],
+-                 test_size: float, trees: int, vip_cut: float,
+-                 n_perm: int, rnd: int):
+-    # ── Encode labels ───────────────────────────────────────────────────────
+-    le = LabelEncoder()
+-    y  = le.fit_transform(data[y_c])
+-    X  = data[x_c]
+-
+-    X_tr, X_te, y_tr, y_te = train_test_split(
+-        X, y, test_size=test_size, stratify=y, random_state=rnd)
+-
+-    # ── Random-Forest feature selection ─────────────────────────────────────
+-    rf = RandomForestClassifier(n_estimators=trees, random_state=rnd)
+-    rf.fit(X_tr, y_tr)
+-    selector = SelectFromModel(rf, prefit=True)
+-    X_tr_sel, X_te_sel = selector.transform(X_tr), selector.transform(X_te)
+-    feat_sel = X.columns[selector.get_support()]
+-    importances = rf.feature_importances_
+-
+-    # ── PLS-DA fit (handles multi-class via one-hot Y) ──────────────────────
+-    n_classes   = len(le.classes_)
+-    lb          = LabelBinarizer()
+-    Y_tr_hot    = lb.fit_transform(y_tr)            # shape: (n, k) or (n,) for binary
+-    if Y_tr_hot.ndim == 1:                          # ensure 2-D
+-        Y_tr_hot = Y_tr_hot.reshape(-1, 1)
+-
+-    pls_da = make_pipeline(StandardScaler(),
+-                           PLSRegression(n_components=min(2, X_tr_sel.shape[1])))
+-    pls_da.fit(X_tr_sel, Y_tr_hot)
+-
+-    # ── Predictions & metrics ───────────────────────────────────────────────
+-    Y_pred_cont = pls_da.predict(X_te_sel)
+-    if n_classes == 2:
+-        prob_scores = Y_pred_cont.ravel()
+-        y_pred      = (prob_scores > 0.5).astype(int)
+-    else:
+-        prob_scores = Y_pred_cont
+-        y_pred      = prob_scores.argmax(axis=1)
+-
+-    acc  = accuracy_score(y_te, y_pred)
+-    r2_tr = pls_da.score(X_tr_sel, Y_tr_hot)
+-    r2_te = pls_da.score(X_te_sel, lb.transform(y_te).reshape(-1, n_classes)
+-                         if n_classes > 2 else Y_pred_cont)
+-    y_cv  = cross_val_predict(pls_da, X_tr_sel, Y_tr_hot, cv=5)
+-    q2    = r2_score(Y_tr_hot, y_cv)
+-
+-    # ── VIP ────────────────────────────────────────────────────────────────
+-    pls_core = pls_da.named_steps["plsregression"]
+-    X_tr_scaled = pls_da.named_steps["standardscaler"].transform(X_tr_sel)
+-    vip_all = vip_scores(pls_core, X_tr_scaled)
+-    vip_df  = (pd.DataFrame({"Feature": feat_sel, "VIP": vip_all})
+-                 .sort_values("VIP", ascending=False))
+-    vip_sel = vip_df.query("VIP >= @vip_cut")
+-
+-    # ── Permutation test ────────────────────────────────────────────────────
+-    rng   = np.random.default_rng(rnd)
+-    perm_acc = []
+-    for i in range(n_perm):
+-        y_perm = shuffle(y_tr, random_state=i)
+-        pls_da.fit(X_tr_sel, lb.transform(y_perm).reshape(-1, n_classes)
+-                   if n_classes > 2 else y_perm.reshape(-1, 1))
+-        Yp = pls_da.predict(X_te_sel)
+-        yp = (Yp.argmax(axis=1) if n_classes > 2 else (Yp.ravel() > 0.5).astype(int))
+-        perm_acc.append(accuracy_score(y_te, yp))
+-    p_val = np.mean(np.array(perm_acc) >= acc)
+-
+-    res = dict(le=le, lb=lb, importances=importances, feat_order=X.columns,
+-               feat_sel=feat_sel, vip_df=vip_df, vip_sel=vip_sel,
+-               X_te_sel=X_te_sel, y_te=y_te, prob=prob_scores,
+-               acc=acc, r2_tr=r2_tr, r2_te=r2_te, q2=q2, pval=p_val,
+-               cm=confusion_matrix(y_te, y_pred),
+-               class_report=classification_report(y_te, y_pred,
+-                                                  target_names=le.classes_,
+-                                                  zero_division=0),
+-               rf=rf, selector=selector, pls=pls_da, perm_acc=perm_acc)
+-    return res
+-
+-R = run_analysis(df, id_col, label_col, feature_cols,
+-                 test_size, n_trees, vip_cut, n_permut, seed)
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Plots
+-# ──────────────────────────────────────────────────────────────────────────────
+-feat_rank = np.argsort(R["importances"])[::-1]
+-fig_imp, ax = plt.subplots(figsize=(6, 8))
+-sns.barplot(x=R["importances"][feat_rank],
+-            y=np.array(R["feat_order"])[feat_rank],
+-            palette="viridis", ax=ax)
+-ax.set_title("RF Feature Importance"); ax.set_xlabel("Importance"); ax.set_ylabel("")
+-st.pyplot(fig_imp); st.divider()
+-
+-# PLS-DA scores (test)
+-scores_test = R["pls"].named_steps["plsregression"].transform(R["X_te_sel"])
+-fig_score, ax = plt.subplots(figsize=(6, 6))
+-for lab in np.unique(R["y_te"]):
+-    m = R["y_te"] == lab
+-    ax.scatter(scores_test[m, 0], scores_test[m, 1],
+-               label=R["le"].inverse_transform([lab])[0], alpha=0.7)
+-ax.set_xlabel("PLS 1"); ax.set_ylabel("PLS 2"); ax.set_title("PLS-DA Scores")
+-ax.legend(); st.pyplot(fig_score); st.divider()
+-
+-# VIP lollipop & heat-map
+-fig_vip, (ax_v, ax_h) = plt.subplots(1, 2, figsize=(12, 6),
+-                                     gridspec_kw={"width_ratios": [3, 1]})
+-ax_v.hlines(y=R["vip_sel"].Feature, xmin=0, xmax=R["vip_sel"].VIP, color="tab:blue")
+-ax_v.plot(R["vip_sel"].VIP, R["vip_sel"].Feature, "o", color="tab:orange")
+-ax_v.set_xlabel("VIP"); ax_v.set_ylabel(""); ax_v.set_title(f"VIP ≥ {vip_cut}")
+-
+-heat = (df[[label_col] + R["vip_sel"].Feature.tolist()]
+-        .groupby(label_col).mean().reindex(R["le"].classes_))
+-sns.heatmap(heat.T, cmap="viridis", annot=True, fmt=".2f",
+-            cbar=True, ax=ax_h)
+-ax_h.set_title("Group means"); ax_h.set_xlabel("Class"); ax_h.set_ylabel("")
+-plt.tight_layout(); st.pyplot(fig_vip); st.divider()
+-
+-# Confusion matrix
+-fig_cm, ax = plt.subplots(figsize=(4, 4))
+-sns.heatmap(R["cm"], annot=True, fmt="d", cmap="Blues",
+-            xticklabels=R["le"].classes_, yticklabels=R["le"].classes_, ax=ax)
+-ax.set_xlabel("Predicted"); ax.set_ylabel("Actual"); ax.set_title("Confusion Matrix")
+-st.pyplot(fig_cm)
+-
+-# ROC curves
+-fig_roc, ax = plt.subplots(figsize=(5, 5))
+-if len(R["le"].classes_) == 2:
+-    fpr, tpr, _ = roc_curve(R["y_te"], R["prob"])
+-    ax.plot(fpr, tpr, label=f"AUC = {auc(fpr, tpr):.2f}")
+-else:
+-    Y_test_hot = R["lb"].transform(R["y_te"])
+-    for i, lab in enumerate(R["le"].classes_):
+-        fpr, tpr, _ = roc_curve(Y_test_hot[:, i], R["prob"][:, i])
+-        ax.plot(fpr, tpr, label=f"{lab} (AUC = {auc(fpr, tpr):.2f})")
+-ax.plot([0, 1], [0, 1], "--", color="grey")
+-ax.set_xlabel("FPR"); ax.set_ylabel("TPR"); ax.set_title("ROC (one-vs-rest)")
+-ax.legend(fontsize="small")
+-st.pyplot(fig_roc); st.divider()
+-
+-# Permutation histogram
+-fig_perm, ax = plt.subplots(figsize=(6, 4))
+-sns.histplot(R["perm_acc"], bins=30, color="skyblue", kde=True, ax=ax)
+-ax.axvline(R["acc"], color="red", ls="--")
+-ax.text(R["acc"]*0.98, ax.get_ylim()[1]*0.9,
+-        f"p = {R['pval']:.4f}", color="red", ha="right")
+-ax.set_xlabel("Accuracy"); ax.set_title("Permutation test")
+-st.pyplot(fig_perm); st.divider()
+-
+-# ──────────────────────────────────────────────────────────────────────────────
+-# Metrics & download
+-# ──────────────────────────────────────────────────────────────────────────────
+-st.subheader("Metrics")
+-st.markdown(f"""
+-* **Accuracy**: {R['acc']:.3f}  
+-* **R²** (train / test): {R['r2_tr']:.3f} / {R['r2_te']:.3f}  
+-* **Q² (5-fold)**: {R['q2']:.3f}  
+-* **Permutation p**: {R['pval']:.4f}
+-""")
+-st.text("Classification report")
+-st.code(R["class_report"])
+-
+-# Zip download
+-orig = Path(up.name).stem
+-tag  = datetime.now().strftime("%Y%m%d")
+-buf_zip = io.BytesIO()
+-with zipfile.ZipFile(buf_zip, "w") as zf:
+-    zf.writestr(f"{orig}_vip_table_{tag}.csv", R["vip_df"].to_csv(index=False))
+-    zf.writestr(f"{orig}_metrics_{tag}.txt", R["class_report"])
+-    zf.writestr(f"{orig}_params_{tag}.txt",
+-                f"test_size={test_size}\n"
+-                f"n_trees={n_trees}\n"
+-                f"vip_cutoff={vip_cut}\n"
+-                f"n_permut={n_permut}\n"
+-                f"seed={seed}")
+-    zf.writestr(f"{orig}_confusion_{tag}.csv",
+-                pd.DataFrame(R["cm"], index=R["le"].classes_,
+-                             columns=R["le"].classes_).to_csv())
+-    # figures
+-    zf.writestr("feature_importance.png",  fig_to_buf(fig_imp).read())
+-    zf.writestr("plsda_scores.png",        fig_to_buf(fig_score).read())
+-    zf.writestr("vip_heatmap.png",         fig_to_buf(fig_vip).read())
+-    zf.writestr("roc_curve.png",           fig_to_buf(fig_roc).read())
+-    zf.writestr("permutation_test.png",    fig_to_buf(fig_perm).read())
+-
+-buf_zip.seek(0)
+-st.download_button(label="📥 Download results (.zip)",
+-                   data=buf_zip,
+-                   file_name=f"{orig}_RFgPLSDA_{tag}.zip",
+-                   mime="application/zip")
+-
+-st.success("Analysis complete – results cached so re-runs with the same "
+-           "inputs are instant!  Change any parameter to refresh.")
+\ No newline at end of file
++st.set_page_config(page_title="RF-gPLSDA",layout="wide")
++analysis_page("rf")
+diff --git a/tests/test_design.py b/tests/test_design.py
+new file mode 100644
+index 0000000..63067ca
+--- /dev/null
++++ b/tests/test_design.py
+@@ -0,0 +1,30 @@
++import unittest
++import numpy as np
++from tests.test_pairwise import pd
++from copie_stats.design import validate_design,permute_labels,q2_from_predictions,permutation_pvalue
++
++class DesignTests(unittest.TestCase):
++    def test_grouped_shuffle_moves_whole_units(self):
++        units = np.repeat(np.arange(8),[1,2,3,4,1,2,3,4])
++        y = np.repeat([0,0,0,0,1,1,1,1],[1,2,3,4,1,2,3,4])
++        out = permute_labels(y,units,"grouped",np.random.default_rng(42))
++        self.assertTrue(any(out != y))
++        self.assertEqual(sorted(out[units==u][0] for u in np.unique(units)),[0]*4+[1]*4)
++        self.assertTrue(all(len(np.unique(out[units==u]))==1 for u in np.unique(units)))
++
++    def test_reject_invalid_designs(self):
++        for y,units,design in [([0,1,0,1],[1,1,2,2],"grouped"),([0,1,0],[1,1,2],"paired"),
++                               ([0,1,0,1],[1,1,None,2],"paired"),([0,1,2,0,1,2],[1,1,1,2,2,2],"paired")]:
++            with self.assertRaises(ValueError): validate_design(y,units,design)
++
++    def test_q2_pooled_baseline(self):
++        y = np.eye(3)[[0,1,2,0]]; pred = y*.8+.1; baseline = np.tile([.5,.25,.25],(4,1))
++        expected = 1-np.sum((y-pred)**2)/np.sum((y-baseline)**2)
++        self.assertEqual(q2_from_predictions(y,pred,baseline),expected)
++        with self.assertRaises(ValueError): q2_from_predictions(y,pred.ravel(),baseline)
++
++    def test_sampled_pvalue_correction(self):
++        self.assertEqual(permutation_pvalue(.9,[.1,.2,.9]),.5)
++        self.assertEqual(permutation_pvalue(.9,[.1,.2]),1/3)
++        self.assertTrue(np.isnan(permutation_pvalue(.9,[])))
++        with self.assertRaises(ValueError): permutation_pvalue(.9,[np.nan])
+diff --git a/tests/test_modeling.py b/tests/test_modeling.py
+new file mode 100644
+index 0000000..05b895a
+--- /dev/null
++++ b/tests/test_modeling.py
+@@ -0,0 +1,106 @@
++import importlib.util
++import unittest
++from unittest.mock import patch
++import numpy as np
++from tests.test_pairwise import pd,Path
++
++HAS_SKLEARN = importlib.util.find_spec("sklearn") is not None
++
++@unittest.skipUnless(HAS_SKLEARN,"scikit-learn unavailable; full predictive validation pending")
++class ModelingTests(unittest.TestCase):
++    def setUp(self):
++        from copie_stats import modeling
++        self.m = modeling
++        self.df = pd.read_csv(Path(__file__).resolve().parents[1]/"Copie_Group_Streamlit_Stats_Tools/example_data/EXAMPLE_DATA_GOOD_2group.csv")
++
++    def run_model(self,frame=None,**kwargs):
++        frame = self.df if frame is None else frame
++        return self.m.run_analysis(frame,frame.columns[0],frame.columns[1],list(frame.columns[2:]),trees=12,n_perm=0,**kwargs)
++
++    def test_heldout_r2_independent_calculation(self):
++        r = self.run_model()
++        true,pred = r["target_test"],r["prediction_test"]
++        expected = 1-((true-pred)**2).sum()/((true-true.mean(axis=0))**2).sum()
++        self.assertAlmostEqual(r["r2_test"],expected)
++        self.assertNotAlmostEqual(r["r2_test"],1.)
++        self.assertEqual(len(true),5)
++
++    def test_permutations_preserve_observed_fit(self):
++        args = (self.df,self.df.columns[0],self.df.columns[1],list(self.df.columns[2:]))
++        a = self.m.run_analysis(*args,trees=12,n_perm=1)
++        b = self.m.run_analysis(*args,trees=12,n_perm=3)
++        np.testing.assert_array_equal(a["prediction_test"],b["prediction_test"])
++        np.testing.assert_array_equal(a["scores_test"],b["scores_test"])
++        model = b["model"]; heldout = self.df.iloc[b["test_indices"]][model.feature_names]
++        expected = model.pls.transform(model.scaler.transform(model.selector.transform(heldout)))
++        np.testing.assert_allclose(b["scores_test"],expected)
++        np.testing.assert_allclose(model.predict(heldout[heldout.columns[::-1]]),b["prediction_test"])
++        self.assertEqual(b["permutation_p"],(np.sum(b["permutation_scores"]>=b["q2"])+1)/4)
++
++    def test_fold_fit_isolation_and_q2(self):
++        original = self.m.fit_model; seen = []
++        def capture(X,*args,**kwargs):
++            seen.append(set(X.index)); return original(X,*args,**kwargs)
++        with patch.object(self.m,"fit_model",side_effect=capture): r = self.run_model()
++        train_set,test_set = set(r["train_indices"]),set(r["test_indices"])
++        self.assertTrue(all(not test_set.intersection(s) for s in seen))
++        for fold in r["cv"]["folds"]:
++            expected = set(r["train_indices"][fold["train"]])
++            self.assertIn(expected,seen)
++            self.assertFalse(expected.intersection(r["train_indices"][fold["validation"]]))
++        true=r["target_train"]; cv=r["cv"]
++        expected=1-((true-cv["prediction"])**2).sum()/((true-cv["baseline"])**2).sum()
++        self.assertAlmostEqual(r["q2"],expected)
++
++    def test_multiclass_renaming_and_one_component(self):
++        frame = pd.read_csv(Path(__file__).resolve().parents[1]/"Copie_Group_Streamlit_Stats_Tools/example_data/EXAMPLE_DATA_GOOD_USE.csv")
++        renamed = frame.copy(); names = {g:f"class-{9-i}" for i,g in enumerate(frame.iloc[:,1].unique())}
++        renamed.iloc[:,1] = renamed.iloc[:,1].map(names)
++        a=self.run_model(frame,kind="pls",max_components=1)
++        b=self.run_model(renamed,kind="pls",max_components=1)
++        np.testing.assert_array_equal(a["test_indices"],b["test_indices"])
++        np.testing.assert_allclose(a["prediction_test"],b["prediction_test"])
++        self.assertEqual(a["scores_test"].shape[1],1)
++        self.assertEqual(a["prediction_test"].shape[1],4)
++
++    def test_grouped_split_boundaries(self):
++        rng=np.random.default_rng(9)
++        for design in ("grouped",):
++            units=np.repeat(np.arange(20),2)
++            y=np.repeat(np.tile([0,1],10),2) if design=="grouped" else np.tile([0,1],20)
++            frame=pd.DataFrame({"id":range(40),"class":y,"unit":units,"a":y+rng.normal(0,.1,40),"b":rng.normal(size=40)})
++            r=self.m.run_analysis(frame,"id","class",["a","b"],design=design,unit_col="unit",trees=12,n_perm=1)
++            self.assertFalse(set(r["train_units"]).intersection(r["test_units"]))
++            for fold in r["cv"]["folds"]:
++                self.assertFalse(set(r["train_units"][fold["train"]]).intersection(r["train_units"][fold["validation"]]))
++
++    def test_pls_tuning_repeated_inside_cv_and_permutations(self):
++        original=self.m.tune_components; seen=[]
++        def capture(X,*args,**kwargs):
++            seen.append(set(X.index)); return original(X,*args,**kwargs)
++        with patch.object(self.m,"tune_components",side_effect=capture):
++            r=self.m.run_analysis(self.df,self.df.columns[0],self.df.columns[1],list(self.df.columns[2:]),kind="pls",max_components=2,n_perm=1)
++        self.assertEqual(len(seen),2*len(r["cv"]["folds"])+1)
++        self.assertTrue(all(not set(r["test_indices"]).intersection(s) for s in seen))
++
++    def test_grouped_metrics_weight_each_unit_once(self):
++        rng = np.random.default_rng(3)
++        units = np.repeat(np.arange(24), np.tile([1,2,5],8))
++        labels = (units % 2).astype(int)
++        frame = pd.DataFrame({"id":range(len(units)),"class":labels,"unit":units,
++                              "x":labels+rng.normal(0,.9,len(units)),"z":rng.normal(size=len(units))})
++        r = self.m.run_analysis(frame,"id","class",["x","z"],design="grouped",unit_col="unit",trees=12,n_perm=1)
++        test_units = r["test_units"]
++        means = np.array([r["prediction_test"][test_units == u].mean(axis=0) for u in pd.unique(test_units)])
++        true = np.array([[labels[units == u][0]] for u in pd.unique(test_units)])
++        expected = 1-np.square(true-means).sum()/np.square(true-true.mean(axis=0)).sum()
++        self.assertAlmostEqual(r["r2_test"],expected)
++        self.assertEqual(r["confusion"].sum(),len(pd.unique(test_units)))
++        for fold in r["cv"]["folds"]:
++            train_units = r["train_units"][fold["train"]]
++            y = r["y_train"][fold["train"]]
++            mean = np.mean([y[train_units == u][0] for u in pd.unique(train_units)])
++            np.testing.assert_allclose(r["cv"]["baseline"][fold["validation"]],mean)
++        cv = r["cv"]["evaluation"]
++        expected_q2 = 1-np.square(cv["target"]-cv["prediction"]).sum()/np.square(cv["target"]-cv["baseline"]).sum()
++        self.assertAlmostEqual(r["q2"],expected_q2)

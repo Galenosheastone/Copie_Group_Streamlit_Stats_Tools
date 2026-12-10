@@ -1,0 +1,146 @@
+{
+  "baseline_commit": "28337020d7a023e5a0809add8fca32a71d4b06cf",
+  "mann_whitney_before": "KeyError('Mann-Whitney')",
+  "mann_whitney_after": "Full display label maps to two-sided Mann\u2013Whitney U",
+  "global_before_significant": {
+    "A_missing": 3.4526037431401114e-07
+  },
+  "global_after": [
+    {
+      "Metabolite": "A_missing",
+      "Group 1": "A",
+      "Group 2": "B",
+      "n1": 0,
+      "n2": 0,
+      "Raw p-value": null,
+      "BH-adjusted p-value": null,
+      "Status": "Fewer than two finite observations in a group",
+      "Family": "Across metabolites for selected pair"
+    },
+    {
+      "Metabolite": "B_differential",
+      "Group 1": "A",
+      "Group 2": "B",
+      "n1": 6,
+      "n2": 6,
+      "Raw p-value": 1.726e-07,
+      "BH-adjusted p-value": 3.453e-07,
+      "Status": "Testable",
+      "Family": "Across metabolites for selected pair"
+    },
+    {
+      "Metabolite": "C_null",
+      "Group 1": "A",
+      "Group 2": "B",
+      "n1": 6,
+      "n2": 6,
+      "Raw p-value": 1.0,
+      "BH-adjusted p-value": 1.0,
+      "Status": "Testable",
+      "Family": "Across metabolites for selected pair"
+    }
+  ],
+  "local_before_significant": {
+    "met": {
+      "A vs B": 0.0003850677113665412
+    }
+  },
+  "local_after": [
+    {
+      "Metabolite": "met",
+      "Group 1": "A",
+      "Group 2": "B",
+      "n1": 0,
+      "n2": 3,
+      "Raw p-value": null,
+      "BH-adjusted p-value": null,
+      "Status": "Fewer than two finite observations in a group",
+      "Family": "Across group contrasts within each metabolite"
+    },
+    {
+      "Metabolite": "met",
+      "Group 1": "A",
+      "Group 2": "C",
+      "n1": 0,
+      "n2": 3,
+      "Raw p-value": null,
+      "BH-adjusted p-value": null,
+      "Status": "Fewer than two finite observations in a group",
+      "Family": "Across group contrasts within each metabolite"
+    },
+    {
+      "Metabolite": "met",
+      "Group 1": "B",
+      "Group 2": "C",
+      "n1": 3,
+      "n2": 3,
+      "Raw p-value": 0.0003850677,
+      "BH-adjusted p-value": 0.0003850677,
+      "Status": "Testable",
+      "Family": "Across group contrasts within each metabolite"
+    }
+  ],
+  "ranking_before": [
+    {
+      "Pipeline": "missing",
+      "proportion_shapiro": null,
+      "avg_abs_skew": null,
+      "avg_excess_kurtosis": null,
+      "mean_abs_excess_kurtosis": null,
+      "proportion_shapiro_rank": null,
+      "avg_abs_skew_rank": null,
+      "avg_excess_kurtosis_rank": null,
+      "rank_sum": 0.0,
+      "overall_rank": 1.0
+    },
+    {
+      "Pipeline": "finite",
+      "proportion_shapiro": 0.9,
+      "avg_abs_skew": 0.1,
+      "avg_excess_kurtosis": 0.1,
+      "mean_abs_excess_kurtosis": 0.1,
+      "proportion_shapiro_rank": 1.0,
+      "avg_abs_skew_rank": 1.0,
+      "avg_excess_kurtosis_rank": 1.0,
+      "rank_sum": 3.0,
+      "overall_rank": 2.0
+    }
+  ],
+  "ranking_after": [
+    {
+      "Pipeline": "missing",
+      "proportion_shapiro": null,
+      "avg_abs_skew": null,
+      "avg_excess_kurtosis": null,
+      "mean_abs_excess_kurtosis": null,
+      "proportion_shapiro_rank": 3.0,
+      "avg_abs_skew_rank": 3.0,
+      "mean_abs_excess_kurtosis_rank": 3.0,
+      "rank_sum": null,
+      "overall_rank": null
+    },
+    {
+      "Pipeline": "finite",
+      "proportion_shapiro": 0.9,
+      "avg_abs_skew": 0.1,
+      "avg_excess_kurtosis": 0.1,
+      "mean_abs_excess_kurtosis": 0.1,
+      "proportion_shapiro_rank": 1.0,
+      "avg_abs_skew_rank": 1.0,
+      "mean_abs_excess_kurtosis_rank": 1.0,
+      "rank_sum": 3.0,
+      "overall_rank": 1.0
+    }
+  ],
+  "rf": {
+    "before_reported_r2": 1.0,
+    "before_independent_r2": 0.9323090018382955,
+    "after_reported_r2": 0.9323090018382956,
+    "after_independent_r2": 0.9323090018382955,
+    "held_out_observations": 5,
+    "after_training_q2": 0.5930114206690691,
+    "seed": 42,
+    "trees": 500,
+    "test_size": 0.2
+  }
+}

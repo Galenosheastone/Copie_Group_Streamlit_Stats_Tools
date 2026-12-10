@@ -1,0 +1,101 @@
+{
+  "base_commit": "28337020d7a023e5a0809add8fca32a71d4b06cf",
+  "instructions": "Review/apply in numeric order. These patches reproduce the working checkout; do not apply them again here. Verification evidence is stored separately.",
+  "series_applies_cleanly": true,
+  "batches": [
+    {
+      "batch": "01-pairwise",
+      "description": "Named pairwise hypotheses and both BH families",
+      "patch": "verification/review-patches/01-pairwise.patch",
+      "files": [
+        ".gitignore",
+        "pytest.ini",
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/__init__.py",
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/pairwise.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/2_Pairwise_streamlit_v3.9.py",
+        "tests/__init__.py",
+        "tests/test_pairwise.py"
+      ]
+    },
+    {
+      "batch": "02-rf-validation",
+      "description": "Observed RF fit and complete workflow validation",
+      "patch": "verification/review-patches/02-rf-validation.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/design.py",
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/modeling.py",
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/model_ui.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/6_RF-gPLSDA_v1.1.py",
+        "tests/test_design.py",
+        "tests/test_modeling.py"
+      ]
+    },
+    {
+      "batch": "03-umap",
+      "description": "Concurrent-safe exports, caches, SHAP representation",
+      "patch": "verification/review-patches/03-umap.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/umap_analysis.py",
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/static_export.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/7_UMAP_v2.0.py",
+        "tests/test_umap.py"
+      ]
+    },
+    {
+      "batch": "04-processing",
+      "description": "Normality ranking and retained processing state",
+      "patch": "verification/review-patches/04-processing.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/preprocessing.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/1_NMR_Processing_v2.8.py",
+        "tests/test_preprocessing.py"
+      ]
+    },
+    {
+      "batch": "05-plsda",
+      "description": "Submitted PLS-DA using shared nested validation",
+      "patch": "verification/review-patches/05-plsda.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/pages/4_PLSDA_streamlit_v3.1.py",
+        "tests/test_ui_state.py"
+      ]
+    },
+    {
+      "batch": "06-anova",
+      "description": "Omnibus BH, exploratory contrasts and clustered annotations",
+      "patch": "verification/review-patches/06-anova.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/anova.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/5_ANOVA_streamlit_v2.3.py",
+        "tests/test_anova.py"
+      ]
+    },
+    {
+      "batch": "07-pca",
+      "description": "Visible PCA input audit and figure/download lifetime",
+      "patch": "verification/review-patches/07-pca.patch",
+      "files": [
+        "Copie_Group_Streamlit_Stats_Tools/copie_stats/pca_input.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/3_Streamlit_PCA_v2.3.py",
+        "tests/test_pca_input.py"
+      ]
+    },
+    {
+      "batch": "08-release",
+      "description": "Launch documentation, Linux locks and release acceptance",
+      "patch": "verification/review-patches/08-release.patch",
+      "files": [
+        "README.md",
+        "Copie_Group_Streamlit_Stats_Tools/app.py",
+        "Copie_Group_Streamlit_Stats_Tools/pages/0_Example_Data_Download_here.py",
+        "Copie_Group_Streamlit_Stats_Tools/requirements.in",
+        "Copie_Group_Streamlit_Stats_Tools/requirements.txt",
+        "requirements-test.in",
+        "requirements-test.txt",
+        "tests/test_browser.py",
+        "tools/check_baseline.py",
+        "tools/verify_release.py"
+      ]
+    }
+  ]
+}

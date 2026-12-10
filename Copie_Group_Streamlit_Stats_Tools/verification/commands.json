@@ -1,0 +1,62 @@
+[
+  {
+    "purpose": "Python 3.12 installation",
+    "command": "uv python install 3.12",
+    "result": "Python 3.12.16 installed"
+  },
+  {
+    "purpose": "Local test environment",
+    "command": "uv venv --python 3.12 /private/tmp/copie-release-312; uv pip install --python /private/tmp/copie-release-312/bin/python -r Copie_Group_Streamlit_Stats_Tools/requirements.txt pytest playwright pip-tools kaleido",
+    "result": "Installed isolated environment; local XGBoost tests used existing OpenMP runtime via DYLD_LIBRARY_PATH"
+  },
+  {
+    "purpose": "Focused numerical and UI regression tests",
+    "command": "python -m pytest -q --ignore=tests/test_browser.py",
+    "result": "44 passed before adding renderer-timeout regression; that additional test passed in the subsequent 9-test UMAP run and the complete Linux run"
+  },
+  {
+    "purpose": "Original-versus-fixed numerical evidence",
+    "command": "python tools/check_baseline.py",
+    "result": "before-after.json; default binary RF R\u00b2 corrected from 1.0 to 0.9323090018382956"
+  },
+  {
+    "purpose": "Local browser acceptance",
+    "command": "DYLD_LIBRARY_PATH=/Library/Frameworks/R.framework/Resources/lib COPIE_BROWSER_TESTS=1 COPIE_BROWSER_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' /private/tmp/copie-release-312/bin/python -m pytest -q tests/test_browser.py --junitxml=/private/tmp/copie-browser-results.xml",
+    "result": "2 tests and all 14 page/dataset subtests passed; concurrent same-name uploads verified"
+  },
+  {
+    "purpose": "Linux environment",
+    "command": "docker run --platform linux/amd64 python:3.12-slim; app mounted read-only in disposable copie-verify-312 container",
+    "result": "Python 3.12.16/Linux x86_64; no application image built or deployed"
+  },
+  {
+    "purpose": "Linux system dependencies",
+    "command": "apt-get install libgomp1 libatomic1; python -m playwright install --with-deps chromium; apt-get install chromium",
+    "result": "Playwright CDN browser download failed certificate-chain validation; Debian signed Chromium 156.0.8078.129 installed and used successfully"
+  },
+  {
+    "purpose": "Runtime hash lock",
+    "command": "python -m piptools compile --allow-unsafe --generate-hashes --resolver=backtracking --output-file=/out/requirements.txt Copie_Group_Streamlit_Stats_Tools/requirements.in",
+    "result": "63 runtime packages pinned and hashed for Linux/Python 3.12"
+  },
+  {
+    "purpose": "Test hash lock",
+    "command": "python -m piptools compile --allow-unsafe --generate-hashes --resolver=backtracking --constraint=/out/requirements.txt --output-file=/out/requirements-test.txt requirements-test.in",
+    "result": "80 test/runtime packages pinned and hashed; runtime versions match"
+  },
+  {
+    "purpose": "Locked installation consistency",
+    "command": "python -m pip install --require-hashes -r /out/requirements.txt -r /out/requirements-test.txt; python -m pip check",
+    "result": "No broken requirements found"
+  },
+  {
+    "purpose": "Complete Linux validation",
+    "command": "docker exec --user 1000:1000 -e MPLCONFIGDIR=/tmp/copie-runner/mpl -e NUMBA_CACHE_DIR=/tmp/copie-runner/numba -e XDG_CACHE_HOME=/tmp/copie-runner/cache -e COPIE_BROWSER_EXECUTABLE=/usr/bin/chromium -e BROWSER_PATH=/usr/bin/chromium -e PYTHONDONTWRITEBYTECODE=1 copie-verify-312 python tools/verify_release.py --output /out/linux-python312.json",
+    "result": "47 tests passed, no skips; full_release_verified=true; 181.474 seconds"
+  },
+  {
+    "purpose": "Syntax and whitespace",
+    "command": "compile() all application, test and tool Python sources in memory; git diff --check",
+    "result": "31 sources compiled including all nine application/page scripts; no whitespace errors"
+  }
+]

@@ -1,0 +1,6 @@
+-r Copie_Group_Streamlit_Stats_Tools/requirements.in
+pytest>=8
+playwright>=1.48
+pip-tools>=7.4
+# Exercise the optional 3-D static export; also requires Chrome/Chromium.
+kaleido>=1.0

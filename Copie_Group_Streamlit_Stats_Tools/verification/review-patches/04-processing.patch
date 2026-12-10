@@ -1,0 +1,712 @@
+diff --git a/Copie_Group_Streamlit_Stats_Tools/copie_stats/preprocessing.py b/Copie_Group_Streamlit_Stats_Tools/copie_stats/preprocessing.py
+new file mode 100644
+index 0000000..97c7bfd
+--- /dev/null
++++ b/Copie_Group_Streamlit_Stats_Tools/copie_stats/preprocessing.py
+@@ -0,0 +1,198 @@
++"""Preprocessing and descriptive normality metrics independent of Streamlit."""
++import numpy as np
++import pandas as pd
++import scipy.stats as stats
++
++def sanitize_label(label: str) -> str:
++    return (
++        str(label)
++        .replace(" ", "")
++        .replace("(", "")
++        .replace(")", "")
++        .replace("-", "")
++        .lower()
++    )
++
++
++def impute_missing(
++    data: pd.DataFrame,
++    numeric_columns,
++    method: str = "Minimum / divisor",
++    divisor: float = 5.0,
++    n_neighbors: int = 5,
++) -> pd.DataFrame:
++    """Impute missing values (and zeros, treated as missing).
++
++    Methods
++    -------
++    "Minimum / divisor" : per-feature (min positive value) / divisor.
++        Left-censored / below-detection assumption. divisor=2 -> half-min.
++    "Half-minimum"      : per-feature (min positive value) / 2.
++    "k-NN"              : k-nearest-neighbour imputation across samples.
++
++    NOTE: the constant fill methods replace every missing value in a feature
++    with the SAME number, which creates a spike in that feature's distribution
++    and therefore influences the downstream normality metrics. k-NN avoids the
++    spike but assumes the data are missing-at-random rather than below-LOD.
++    """
++    df = data.copy()
++    block = df[numeric_columns].apply(pd.to_numeric, errors="coerce").replace(0, np.nan)
++
++    if method == "k-NN":
++        from sklearn.impute import KNNImputer
++        imputer = KNNImputer(n_neighbors=n_neighbors, keep_empty_features=True)
++        imputed = imputer.fit_transform(block)
++        df[numeric_columns] = pd.DataFrame(imputed, columns=numeric_columns, index=df.index)
++        return df
++
++    div = 2.0 if method == "Half-minimum" else float(divisor)
++    fill = block.min(skipna=True) / div
++    for col in numeric_columns:
++        fv = fill[col]
++        df[col] = block[col].fillna(fv) if pd.notna(fv) else block[col]
++    return df
++
++
++def pqn_normalize(df_block: pd.DataFrame) -> pd.DataFrame:
++    """Probabilistic Quotient Normalization (Dieterle et al. 2006).
++
++    1) total-area normalize each sample,
++    2) build a reference spectrum = median across samples,
++    3) per-sample dilution factor = median of (sample / reference) quotients,
++    4) divide each sample by its dilution factor.
++    Generally preferred over total-sum/median for dilution effects in NMR.
++    """
++    X = df_block.astype(float)
++    totals = X.sum(axis=1).replace(0, np.nan)
++    X_tn = X.div(totals, axis=0)                 # integral normalization
++    ref = X_tn.median(axis=0).replace(0, np.nan)  # reference spectrum
++    quotients = X_tn.div(ref, axis=1)
++    dilution = quotients.median(axis=1).replace(0, np.nan)
++    return X_tn.div(dilution, axis=0)
++
++
++def apply_transformations(
++    data: pd.DataFrame,
++    numeric_columns,
++    impute_method: str,
++    impute_divisor: float,
++    n_neighbors: int,
++    normalization_method,           # None | "Sum" | "Median" | "PQN"
++    log_method,                     # "None" | "log" | "glog"
++    scaling_method,                 # None | "Mean-center" | "Autoscale..." | "Pareto" | "Range"
++) -> pd.DataFrame:
++    # 1) Imputation
++    df = impute_missing(data, numeric_columns, impute_method, impute_divisor, n_neighbors)
++
++    # 2) Sample-wise normalization
++    if normalization_method == "Sum":
++        rs = df[numeric_columns].sum(axis=1).replace(0, np.nan)
++        df[numeric_columns] = df[numeric_columns].div(rs, axis=0)
++    elif normalization_method == "Median":
++        rm = df[numeric_columns].median(axis=1).replace(0, np.nan)
++        df[numeric_columns] = df[numeric_columns].div(rm, axis=0)
++    elif normalization_method == "PQN":
++        df[numeric_columns] = pqn_normalize(df[numeric_columns])
++
++    # 3) Log / variance-stabilizing transform
++    if log_method == "log":
++        df[numeric_columns] = np.log(df[numeric_columns])
++    elif log_method == "glog":
++        block = df[numeric_columns]
++        pos = block.values[np.isfinite(block.values) & (block.values > 0)]
++        lam = float(np.nanmin(pos)) ** 2 if pos.size else 1e-8
++        # generalized log: ln(x + sqrt(x^2 + lambda)); stabilizes low-end variance
++        df[numeric_columns] = np.log(block + np.sqrt(block ** 2 + lam))
++
++    # 4) Column-wise scaling
++    for col in numeric_columns:
++        col_data = df[col]
++        if scaling_method == "Mean-center":
++            df[col] = col_data - col_data.mean()
++        elif scaling_method == "Autoscale (mean-center + unit variance)":
++            std = col_data.std()
++            df[col] = (col_data - col_data.mean()) / std if std else (col_data - col_data.mean())
++        elif scaling_method == "Pareto":
++            std = col_data.std()
++            df[col] = (col_data - col_data.mean()) / np.sqrt(std) if std else (col_data - col_data.mean())
++        elif scaling_method == "Range":
++            rng = col_data.max() - col_data.min()
++            df[col] = (col_data - col_data.min()) / rng if rng else 0
++    return df
++
++
++def mardia_skewness(X: np.ndarray):
++    """Proper Mardia multivariate skewness b1,p and its chi-square p-value.
++
++    b1,p = (1/n^2) * sum_i sum_j [ (x_i - xbar)' S^-1 (x_j - xbar) ]^3
++    Test stat (n/6)*b1,p ~ chi2 with df = p(p+1)(p+2)/6 under multivariate normality.
++    Returns (b1p, p_value). Requires n > p (covariance must be invertible);
++    in typical metabolomics data (features >> samples) this is NOT estimable and
++    the function returns (nan, nan).
++    """
++    X = np.asarray(X, dtype=float)
++    n, p = X.shape
++    if n <= p + 1:
++        return np.nan, np.nan
++    Xc = X - X.mean(axis=0)
++    S = np.atleast_2d(np.cov(Xc, rowvar=False))
++    try:
++        S_inv = np.linalg.inv(S)
++    except np.linalg.LinAlgError:
++        return np.nan, np.nan
++    D = Xc @ S_inv @ Xc.T            # n x n Mahalanobis-type inner products
++    b1p = float((D ** 3).sum() / (n ** 2))
++    dof = p * (p + 1) * (p + 2) / 6.0
++    chi_stat = (n / 6.0) * b1p
++    p_value = float(stats.chi2.sf(chi_stat, dof))
++    return b1p, p_value
++
++
++def compute_normality_metrics(processed_data,numeric_columns,do_mardia=False,do_anderson=False):
++    skew,kurt,shapiro_p,ad_pass = [],[],[],[]
++    for name in numeric_columns:
++        values = pd.to_numeric(processed_data[name],errors="coerce").to_numpy(dtype=float)
++        values = values[np.isfinite(values)]
++        if len(values)<4 or np.ptp(values)==0:
++            continue
++        skew.append(abs(stats.skew(values)))
++        kurt.append(stats.kurtosis(values,fisher=True))
++        shapiro_p.append(stats.shapiro(values).pvalue)
++        if do_anderson:
++            result=stats.anderson(values,dist="norm",method="interpolate")
++            ad_pass.append(float(result.pvalue > .05) if np.isfinite(result.pvalue) else np.nan)
++    def average(values):
++        values=np.asarray(values,dtype=float); values=values[np.isfinite(values)]
++        return float(values.mean()) if len(values) else np.nan
++    mardia=np.nan
++    if do_mardia:
++        complete=processed_data[numeric_columns].replace([np.inf,-np.inf],np.nan).dropna()
++        if complete.shape[1] and len(complete)>complete.shape[1]+1:
++            mardia,_=mardia_skewness(complete.to_numpy(dtype=float))
++    return {"avg_abs_skew":average(skew),"avg_excess_kurtosis":average(kurt),
++            "mean_abs_excess_kurtosis":average(np.abs(kurt)),
++            "proportion_shapiro":average([float(p>.05) for p in shapiro_p if np.isfinite(p)]),
++            "proportion_anderson":average(ad_pass) if do_anderson else np.nan,
++            "mardia_stat":mardia}
++
++
++def advanced_ranking(frame,do_mardia=False,do_anderson=False):
++    ranked=frame.copy()
++    metrics={"proportion_shapiro":False,"avg_abs_skew":True,"mean_abs_excess_kurtosis":True}
++    if do_mardia: metrics["mardia_stat"]=True
++    if do_anderson: metrics["proportion_anderson"]=False
++    unavailable=[]; ranks=[]
++    has_metric=pd.Series(False,index=ranked.index)
++    for metric,ascending in metrics.items():
++        values=pd.to_numeric(ranked.get(metric,pd.Series(np.nan,index=ranked.index)),errors="coerce").replace([np.inf,-np.inf],np.nan)
++        if values.isna().all():
++            unavailable.append(metric); continue
++        has_metric |= values.notna()
++        name=metric+"_rank"
++        ranked[name]=values.rank(method="min",ascending=ascending).fillna(len(frame)+1)
++        ranks.append(name)
++    ranked["rank_sum"]=ranked[ranks].sum(axis=1) if ranks else np.nan
++    ranked.loc[~has_metric,"rank_sum"]=np.nan
++    ranked["overall_rank"]=ranked.rank_sum.rank(method="min")
++    ranked.attrs["unavailable_metrics"]=unavailable
++    return ranked
+diff --git a/Copie_Group_Streamlit_Stats_Tools/pages/1_NMR_Processing_v2.8.py b/Copie_Group_Streamlit_Stats_Tools/pages/1_NMR_Processing_v2.8.py
+index 34854c4..c9b8e55 100644
+--- a/Copie_Group_Streamlit_Stats_Tools/pages/1_NMR_Processing_v2.8.py
++++ b/Copie_Group_Streamlit_Stats_Tools/pages/1_NMR_Processing_v2.8.py
+@@ -17,25 +17,19 @@ st.set_page_config(page_title="Streamlit_NMR_Processing_v2.7_cached", layout="wi
+ 
+ import pandas as pd
+ import numpy as np
++import matplotlib
++matplotlib.use("Agg")
+ import matplotlib.pyplot as plt
+ import seaborn as sns
+ import random
+-import scipy.stats as stats
+-from sklearn.impute import KNNImputer
+-from statannotations.Annotator import Annotator
++import hashlib
++import io
++from copie_stats.preprocessing import (sanitize_label, impute_missing, pqn_normalize, apply_transformations,
++    mardia_skewness, compute_normality_metrics, advanced_ranking)
+ 
+ # -------------------------------------------------------------------------
+ # HELPER – keep filename tags tidy
+ # -------------------------------------------------------------------------
+-def sanitize_label(label: str) -> str:
+-    return (
+-        str(label)
+-        .replace(" ", "")
+-        .replace("(", "")
+-        .replace(")", "")
+-        .replace("-", "")
+-        .lower()
+-    )
+ 
+ st.title("Copié Lab NMR Metabolomics Data Processing Streamlit App")
+ st.write("""
+@@ -46,213 +40,13 @@ This app helps you:
+ 4. Apply a single transformation pipeline and download the result
+ """)
+ 
+-#############################
+-# CORE PROCESSING FUNCTIONS #
+-#############################
+-
+-def impute_missing(
+-    data: pd.DataFrame,
+-    numeric_columns,
+-    method: str = "Minimum / divisor",
+-    divisor: float = 5.0,
+-    n_neighbors: int = 5,
+-) -> pd.DataFrame:
+-    """Impute missing values (and zeros, treated as missing).
+-
+-    Methods
+-    -------
+-    "Minimum / divisor" : per-feature (min positive value) / divisor.
+-        Left-censored / below-detection assumption. divisor=2 -> half-min.
+-    "Half-minimum"      : per-feature (min positive value) / 2.
+-    "k-NN"              : k-nearest-neighbour imputation across samples.
+-
+-    NOTE: the constant fill methods replace every missing value in a feature
+-    with the SAME number, which creates a spike in that feature's distribution
+-    and therefore influences the downstream normality metrics. k-NN avoids the
+-    spike but assumes the data are missing-at-random rather than below-LOD.
+-    """
+-    df = data.copy()
+-    block = df[numeric_columns].apply(pd.to_numeric, errors="coerce").replace(0, np.nan)
+-
+-    if method == "k-NN":
+-        imputer = KNNImputer(n_neighbors=n_neighbors)
+-        imputed = imputer.fit_transform(block)
+-        df[numeric_columns] = pd.DataFrame(imputed, columns=numeric_columns, index=df.index)
+-        return df
+-
+-    div = 2.0 if method == "Half-minimum" else float(divisor)
+-    fill = block.min(skipna=True) / div
+-    for col in numeric_columns:
+-        fv = fill[col]
+-        df[col] = block[col].fillna(fv) if pd.notna(fv) else block[col]
+-    return df
+-
+-
+-def pqn_normalize(df_block: pd.DataFrame) -> pd.DataFrame:
+-    """Probabilistic Quotient Normalization (Dieterle et al. 2006).
+-
+-    1) total-area normalize each sample,
+-    2) build a reference spectrum = median across samples,
+-    3) per-sample dilution factor = median of (sample / reference) quotients,
+-    4) divide each sample by its dilution factor.
+-    Generally preferred over total-sum/median for dilution effects in NMR.
+-    """
+-    X = df_block.astype(float)
+-    totals = X.sum(axis=1).replace(0, np.nan)
+-    X_tn = X.div(totals, axis=0)                 # integral normalization
+-    ref = X_tn.median(axis=0).replace(0, np.nan)  # reference spectrum
+-    quotients = X_tn.div(ref, axis=1)
+-    dilution = quotients.median(axis=1).replace(0, np.nan)
+-    return X_tn.div(dilution, axis=0)
+-
+-
+-def apply_transformations(
+-    data: pd.DataFrame,
+-    numeric_columns,
+-    impute_method: str,
+-    impute_divisor: float,
+-    n_neighbors: int,
+-    normalization_method,           # None | "Sum" | "Median" | "PQN"
+-    log_method,                     # "None" | "log" | "glog"
+-    scaling_method,                 # None | "Mean-center" | "Autoscale..." | "Pareto" | "Range"
+-) -> pd.DataFrame:
+-    # 1) Imputation
+-    df = impute_missing(data, numeric_columns, impute_method, impute_divisor, n_neighbors)
+-
+-    # 2) Sample-wise normalization
+-    if normalization_method == "Sum":
+-        rs = df[numeric_columns].sum(axis=1).replace(0, np.nan)
+-        df[numeric_columns] = df[numeric_columns].div(rs, axis=0)
+-    elif normalization_method == "Median":
+-        rm = df[numeric_columns].median(axis=1).replace(0, np.nan)
+-        df[numeric_columns] = df[numeric_columns].div(rm, axis=0)
+-    elif normalization_method == "PQN":
+-        df[numeric_columns] = pqn_normalize(df[numeric_columns])
+-
+-    # 3) Log / variance-stabilizing transform
+-    if log_method == "log":
+-        df[numeric_columns] = np.log(df[numeric_columns])
+-    elif log_method == "glog":
+-        block = df[numeric_columns]
+-        pos = block.values[np.isfinite(block.values) & (block.values > 0)]
+-        lam = float(np.nanmin(pos)) ** 2 if pos.size else 1e-8
+-        # generalized log: ln(x + sqrt(x^2 + lambda)); stabilizes low-end variance
+-        df[numeric_columns] = np.log(block + np.sqrt(block ** 2 + lam))
+-
+-    # 4) Column-wise scaling
+-    for col in numeric_columns:
+-        col_data = df[col]
+-        if scaling_method == "Mean-center":
+-            df[col] = col_data - col_data.mean()
+-        elif scaling_method == "Autoscale (mean-center + unit variance)":
+-            std = col_data.std()
+-            df[col] = (col_data - col_data.mean()) / std if std else (col_data - col_data.mean())
+-        elif scaling_method == "Pareto":
+-            std = col_data.std()
+-            df[col] = (col_data - col_data.mean()) / np.sqrt(std) if std else (col_data - col_data.mean())
+-        elif scaling_method == "Range":
+-            rng = col_data.max() - col_data.min()
+-            df[col] = (col_data - col_data.min()) / rng if rng else 0
+-    return df
+-
+-
+-def mardia_skewness(X: np.ndarray):
+-    """Proper Mardia multivariate skewness b1,p and its chi-square p-value.
+-
+-    b1,p = (1/n^2) * sum_i sum_j [ (x_i - xbar)' S^-1 (x_j - xbar) ]^3
+-    Test stat (n/6)*b1,p ~ chi2 with df = p(p+1)(p+2)/6 under multivariate normality.
+-    Returns (b1p, p_value). Requires n > p (covariance must be invertible);
+-    in typical metabolomics data (features >> samples) this is NOT estimable and
+-    the function returns (nan, nan).
+-    """
+-    X = np.asarray(X, dtype=float)
+-    n, p = X.shape
+-    if n <= p + 1:
+-        return np.nan, np.nan
+-    Xc = X - X.mean(axis=0)
+-    S = np.cov(Xc, rowvar=False)
+-    try:
+-        S_inv = np.linalg.inv(S)
+-    except np.linalg.LinAlgError:
+-        return np.nan, np.nan
+-    D = Xc @ S_inv @ Xc.T            # n x n Mahalanobis-type inner products
+-    b1p = float((D ** 3).sum() / (n ** 2))
+-    dof = p * (p + 1) * (p + 2) / 6.0
+-    chi_stat = (n / 6.0) * b1p
+-    p_value = float(stats.chi2.sf(chi_stat, dof))
+-    return b1p, p_value
+-
+-
+-def compute_normality_metrics(
+-    processed_data: pd.DataFrame,
+-    numeric_columns,
+-    do_mardia: bool = False,
+-    do_anderson: bool = False,
+-) -> dict:
+-    skew_list, kurt_list, shapiro_ps, ad_success = [], [], [], []
+-    for col in numeric_columns:
+-        vals = processed_data[col].dropna()
+-        if len(vals) > 3:
+-            skew_list.append(abs(stats.skew(vals)))
+-            kurt_list.append(stats.kurtosis(vals))
+-            _, p = stats.shapiro(vals)
+-            shapiro_ps.append(p)
+-            if do_anderson:
+-                ad = stats.anderson(vals, dist='norm')
+-                idx = next((i for i, l in enumerate(ad.significance_level) if abs(l - 5) < 1e-6), None)
+-                ad_success.append(1 if idx is not None and ad.statistic < ad.critical_values[idx] else 0)
+-            else:
+-                ad_success.append(np.nan)
+-        else:
+-            skew_list.append(np.nan)
+-            kurt_list.append(np.nan)
+-            shapiro_ps.append(np.nan)
+-            ad_success.append(np.nan)
+-    avg_skew = np.nanmean(skew_list)
+-    avg_kurt = np.nanmean(kurt_list)
+-    prop_sh = np.nanmean([p > 0.05 for p in shapiro_ps if not np.isnan(p)])
+-    prop_ad = np.nanmean(ad_success) if do_anderson else np.nan
+-
+-    mardia = np.nan
+-    if do_mardia:
+-        X = processed_data[numeric_columns].dropna()
+-        mardia, _ = mardia_skewness(X.values)
+-    return {
+-        'avg_abs_skew':        avg_skew,
+-        'avg_excess_kurtosis': avg_kurt,
+-        'proportion_shapiro':  prop_sh,
+-        'mardia_stat':         mardia,
+-        'prop_anderson':       prop_ad
+-    }
+-
+-
+-def advanced_ranking(df: pd.DataFrame, do_mardia: bool, do_anderson: bool) -> pd.DataFrame:
+-    """Equal-weighted Borda-style rank aggregation across normality metrics.
+-
+-    CAVEAT: skew, kurtosis, Shapiro (and Mardia) all measure normality and are
+-    correlated, so they jointly carry more weight than e.g. Anderson-Darling.
+-    Adding/removing a metric silently re-weights the ranking. This is a heuristic
+-    for exploration, not an optimal model-selection criterion.
+-    """
+-    rank_df = df.copy()
+-    dirs = {'proportion_shapiro': 'desc', 'avg_abs_skew': 'asc', 'avg_excess_kurtosis': 'asc'}
+-    if do_mardia:   dirs['mardia_stat'] = 'asc'
+-    if do_anderson: dirs['prop_anderson'] = 'desc'
+-    for metric, direction in dirs.items():
+-        if metric in rank_df:
+-            rank_df[f"{metric}_rank"] = rank_df[metric].rank(method='min', ascending=(direction == 'asc'))
+-    ranks = [c for c in rank_df if c.endswith('_rank')]
+-    rank_df['rank_sum']     = rank_df[ranks].sum(axis=1)
+-    rank_df['overall_rank'] = rank_df['rank_sum'].rank(method='min')
+-    return rank_df
+-
+ ########################
+ # CACHED UTILITY FUNCS #
+ ########################
+ 
+-@st.cache_data(show_spinner=False)
+-def load_and_clean(uploaded_file):
+-    df = pd.read_csv(uploaded_file)
++@st.cache_data(show_spinner=False, ttl=3600, max_entries=10)
++def load_and_clean(content):
++    df = pd.read_csv(io.BytesIO(content))
+     df.replace('ND', np.nan, inplace=True)
+     def to_numeric_if_possible(col):
+         try:
+@@ -261,17 +55,17 @@ def load_and_clean(uploaded_file):
+             return col
+     return df.apply(to_numeric_if_possible)
+ 
+-@st.cache_data(show_spinner=False)
++@st.cache_data(show_spinner=False, ttl=3600, max_entries=10)
+ def original_imputed(data: pd.DataFrame, numeric_columns, impute_method, impute_divisor, n_neighbors):
+     return impute_missing(data, numeric_columns, impute_method, impute_divisor, n_neighbors)
+ 
+-@st.cache_data(show_spinner=False)
++@st.cache_data(show_spinner=False, ttl=3600, max_entries=10)
+ def cached_transform(data, numeric_columns, impute_method, impute_divisor, n_neighbors,
+                      normalization_method, log_method, scaling_method):
+     return apply_transformations(data, numeric_columns, impute_method, impute_divisor,
+                                  n_neighbors, normalization_method, log_method, scaling_method)
+ 
+-@st.cache_data(show_spinner=False)
++@st.cache_data(show_spinner=False, ttl=3600, max_entries=10)
+ def cached_compute_metrics(processed_df, numeric_columns, do_mardia, do_anderson):
+     return compute_normality_metrics(processed_df, numeric_columns, do_mardia, do_anderson)
+ 
+@@ -284,7 +78,8 @@ if not uploaded_file:
+     st.info("⬆️  Upload a CSV to get started.")
+     st.stop()
+ 
+-data = load_and_clean(uploaded_file)
++data = load_and_clean(uploaded_file.getvalue())
++data_digest = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
+ st.write("### Uploaded Data (Preview)")
+ st.dataframe(data.head())
+ 
+@@ -343,90 +138,44 @@ do_mardia   = st.checkbox("Compute Mardia's multivariate skewness?", value=False
+                                "and will return NaN.")
+ do_anderson = st.checkbox("Compute Anderson–Darling proportion?", value=False)
+ 
++comparison_signature = (data_digest, metadata_cols, impute_method, impute_divisor, n_neighbors,
++                        tuple(selected_norm), tuple(selected_log), tuple(selected_scale), do_mardia, do_anderson)
+ if st.button("Run Comparison"):
+     results = []
+     for n in selected_norm:
+         for l in selected_log:
+             for s in selected_scale:
+-                norm  = None if n == "None" else n
+-                scale = None if s == "None" else s
+-                proc  = cached_transform(data, numeric_columns, impute_method, impute_divisor,
+-                                         n_neighbors, norm, l, scale)
+-                mets  = cached_compute_metrics(proc, numeric_columns, do_mardia, do_anderson)
+-                row = {
+-                    'Normalization':       n,
+-                    'Log':                 l,
+-                    'Scaling':             s,
+-                    'avg_abs_skew':        mets['avg_abs_skew'],
+-                    'avg_excess_kurtosis': mets['avg_excess_kurtosis'],
+-                    'prop_shapiro>0.05':   mets['proportion_shapiro']
+-                }
+-                if do_mardia:   row['mardia_stat']        = mets['mardia_stat']
+-                if do_anderson: row['prop_anderson>0.05'] = mets['prop_anderson']
+-                results.append(row)
+-
+-    results_df = pd.DataFrame(results)
+-    st.write("### Comparison Results")
+-    st.dataframe(results_df)
+-
+-    if do_mardia and results_df.get('mardia_stat', pd.Series(dtype=float)).isna().all():
+-        st.warning(
+-            "Mardia's statistic is NaN for every pipeline — you have at least as many "
+-            "features as samples (n ≤ p), so the covariance matrix is not invertible. "
+-            "Mardia's test is not applicable to this dataset."
+-        )
+-
+-    if not results_df.empty:
++                proc = cached_transform(data, numeric_columns, impute_method, impute_divisor,
++                    n_neighbors, None if n == "None" else n, l, None if s == "None" else s)
++                metrics = cached_compute_metrics(proc, numeric_columns, do_mardia, do_anderson)
++                results.append({"Normalization": n, "Log": l, "Scaling": s, **metrics})
++    st.session_state["nmr.comparison"] = pd.DataFrame(results)
++    st.session_state["nmr.comparison_signature"] = comparison_signature
++if st.session_state.get("nmr.comparison_signature") == comparison_signature:
++    results_df = st.session_state["nmr.comparison"]
++    if results_df.empty:
++        st.info("Select at least one normalization, transform, and scaling method.")
++    else:
+         ranked = advanced_ranking(results_df, do_mardia, do_anderson)
+-        for c in ['avg_abs_skew', 'avg_excess_kurtosis', 'prop_shapiro>0.05', 'mardia_stat', 'prop_anderson>0.05']:
+-            if c in ranked: ranked[c] = ranked[c].round(3)
+-
+-        st.write("### Advanced Ranking")
+-        st.caption(
+-            "Equal-weighted rank sum across the selected normality metrics. Because "
+-            "skew/kurtosis/Shapiro/Mardia all measure normality, they jointly outweigh "
+-            "Anderson–Darling — interpret as a heuristic guide."
+-        )
++        st.write("### Comparison and ranking")
++        st.caption("Equal-weighted ranks: lower absolute skew and mean absolute excess kurtosis; higher Shapiro and selected Anderson–Darling passing proportions. Normality summaries are descriptive, not a validated pipeline-selection criterion. Missing values receive a rank worse than every available value.")
++        if ranked.attrs.get("unavailable_metrics"):
++            st.warning("Unavailable for every pipeline; omitted from ranking: " + ", ".join(ranked.attrs["unavailable_metrics"]))
+         st.dataframe(ranked)
+-
+-        best = ranked[ranked['overall_rank'] == 1]
+-        st.write("#### Best Transformation(s)")
+-        st.dataframe(best)
+-
+-        if not best.empty:
+-            best_desc = []
+-            for _, row in best.iterrows():
+-                best_desc.append(
+-                    f"• Normalization: **{row['Normalization']}**, "
+-                    f"Log: **{row['Log']}**, "
+-                    f"Scaling: **{row['Scaling']}**"
+-                )
+-            summary = "  \n".join(best_desc)
+-            st.success(
+-                "✅ **Recommended transformation pipeline(s)** based on overall rank "
+-                "(lower skew/kurtosis + higher normality p-values):  \n"
+-                f"{summary}"
+-            )
+-
+-        if 'prop_shapiro>0.05' in ranked and 'avg_abs_skew' in ranked:
+-            fig, ax = plt.subplots()
+-            sns.scatterplot(
+-                data=ranked,
+-                x='prop_shapiro>0.05',
+-                y='avg_abs_skew',
+-                hue='Normalization',
+-                style='Scaling',
+-                s=100, ax=ax
+-            )
+-            ax.set_title("Comparison of Transformations")
+-            for i in best.index:
+-                r = ranked.loc[i]
+-                ax.scatter(
+-                    r['prop_shapiro>0.05'],
+-                    r['avg_abs_skew'],
+-                    color='red', s=200, marker='*'
+-                )
++        st.download_button("Download comparison CSV", ranked.to_csv(index=False).encode(), "normality_comparison.csv", "text/csv")
++        best = ranked[ranked.overall_rank == 1]
++        if best.empty:
++            st.info("No usable metrics: no pipeline recommendation is available.")
++        else:
++            st.write("#### Best-ranked transformation(s)")
++            st.dataframe(best[["Normalization", "Log", "Scaling", "rank_sum"]])
++        fig, ax = plt.subplots()
++        try:
++            sns.scatterplot(data=ranked, x="proportion_shapiro", y="avg_abs_skew",
++                            hue="Normalization", style="Scaling", s=100, ax=ax)
++            ax.set_title("Descriptive normality comparison")
+             st.pyplot(fig)
++        finally:
+             plt.close(fig)
+ 
+ # --- 2) Single-Run Processing --- #
+@@ -449,6 +198,8 @@ scale_map   = {
+ scale_choice = st.selectbox("Scaling method", list(scale_map.keys()), index=2)
+ scale_method = scale_map[scale_choice]
+ 
++processing_signature = (data_digest, metadata_cols, impute_method, impute_divisor, n_neighbors,
++                        norm_method, log_method, scale_method)
+ if st.button("Process Data"):
+     final_norm  = None if norm_method == "None" else norm_method
+     final_scale = None if scale_method == "None" else scale_method
+@@ -457,11 +208,16 @@ if st.button("Process Data"):
+         data, numeric_columns, impute_method, impute_divisor, n_neighbors,
+         final_norm, log_method, final_scale
+     )
++    st.session_state["nmr.processed"] = processed
++    st.session_state["nmr.original"] = original_imputed(data, numeric_columns, impute_method, impute_divisor, n_neighbors)
++    st.session_state["nmr.processing_signature"] = processing_signature
++
++if st.session_state.get("nmr.processing_signature") == processing_signature:
++    processed = st.session_state["nmr.processed"]
++    orig = st.session_state["nmr.original"]
+     st.write("### Processed Data Preview")
+     st.dataframe(processed.head())
+ 
+-    orig = original_imputed(data, numeric_columns, impute_method, impute_divisor, n_neighbors)
+-
+     # Histogram comparison for a single variable
+     sel_var = st.selectbox("Variable to plot", numeric_columns)
+     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+@@ -494,13 +250,13 @@ if st.button("Process Data"):
+         plt.close(fig)
+     else:
+         g = sns.clustermap(mat, cmap='viridis', figsize=(10, 8))
+-        plt.title("Clustered Heatmap")
++        g.ax_heatmap.set_title("Clustered Heatmap")
+         st.pyplot(g.fig)
+         plt.close(g.fig)
+ 
+     # Boxplots before & after
+     st.write("#### Boxplots Before & After")
+-    cols = random.sample(numeric_columns, min(10, len(numeric_columns)))
++    cols = random.Random(42).sample(numeric_columns, min(10, len(numeric_columns)))
+     fig, axes = plt.subplots(2, 1, figsize=(12, 8))
+     sns.boxplot(data=orig[cols], ax=axes[0])
+     axes[0].set_title("Before")
+diff --git a/tests/test_preprocessing.py b/tests/test_preprocessing.py
+new file mode 100644
+index 0000000..4f66f50
+--- /dev/null
++++ b/tests/test_preprocessing.py
+@@ -0,0 +1,53 @@
++import unittest
++import numpy as np
++from tests.test_pairwise import pd
++from copie_stats.preprocessing import compute_normality_metrics,advanced_ranking,apply_transformations
++
++class PreprocessingTests(unittest.TestCase):
++    def test_shapiro_and_selected_anderson_affect_ranking(self):
++        df=pd.DataFrame({'proportion_shapiro':[.9,.1],'avg_abs_skew':[.1,.1],
++                         'mean_abs_excess_kurtosis':[.2,.2],'proportion_anderson':[.1,.9]})
++        base=advanced_ranking(df)
++        self.assertLess(base.overall_rank.iloc[0],base.overall_rank.iloc[1])
++        both=advanced_ranking(df,do_anderson=True)
++        self.assertEqual(both.overall_rank.iloc[0],both.overall_rank.iloc[1])
++        self.assertIn('proportion_anderson_rank',both)
++
++    def test_missing_metrics_cannot_win(self):
++        df=pd.DataFrame({'proportion_shapiro':[np.nan,.9],'avg_abs_skew':[np.nan,.1],
++                         'mean_abs_excess_kurtosis':[np.nan,.1]})
++        ranked=advanced_ranking(df)
++        self.assertTrue(np.isnan(ranked.overall_rank.iloc[0]))
++        partial = df.copy(); partial.loc[0,'avg_abs_skew']=.1
++        penalized=advanced_ranking(partial)
++        self.assertGreater(penalized.overall_rank.iloc[0],penalized.overall_rank.iloc[1])
++        missing=advanced_ranking(df.iloc[:1],True,True)
++        self.assertTrue(missing.overall_rank.isna().all())
++        self.assertEqual(len(missing.attrs['unavailable_metrics']),5)
++
++    def test_absolute_kurtosis_and_canonical_keys(self):
++        from scipy.stats import kurtosis
++        rng=np.random.default_rng(42)
++        frame=pd.DataFrame({'flat':rng.uniform(-1,1,200),'heavy':rng.laplace(size=200)})
++        metrics=compute_normality_metrics(frame,list(frame),do_anderson=True)
++        expected=np.mean([abs(kurtosis(frame[c])) for c in frame])
++        self.assertAlmostEqual(metrics['mean_abs_excess_kurtosis'],expected)
++        self.assertGreater(metrics['mean_abs_excess_kurtosis'],abs(metrics['avg_excess_kurtosis']))
++        ranks=advanced_ranking(pd.DataFrame([metrics]),do_anderson=True)
++        self.assertIn('proportion_shapiro_rank',ranks)
++        self.assertIn('proportion_anderson_rank',ranks)
++
++    def test_untestable_metrics_explicit(self):
++        frame=pd.DataFrame({'missing':[np.nan]*5,'constant':[1]*5})
++        result=compute_normality_metrics(frame,list(frame),True,True)
++        self.assertTrue(all(np.isnan(v) for v in result.values()))
++
++    def test_bundled_processing(self):
++        from tests.test_pairwise import Path
++        root=Path(__file__).resolve().parents[1]/'Copie_Group_Streamlit_Stats_Tools/example_data'
++        for file in root.glob('*.csv'):
++            data=pd.read_csv(file); features=list(data.columns[2:])
++            result=apply_transformations(data,features,'Minimum / divisor',5,5,'PQN','glog','Autoscale (mean-center + unit variance)')
++            self.assertTrue(np.isfinite(result[features]).all().all())
++            self.assertEqual(result.shape,data.shape)
++            np.testing.assert_allclose(result[features].mean(),0,atol=1e-8)
