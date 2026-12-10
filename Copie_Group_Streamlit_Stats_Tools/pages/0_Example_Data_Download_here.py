@@ -30,7 +30,7 @@ st.set_page_config(page_title="Download Example Data", layout="wide")
 DATA_DIR = Path(__file__).parent.parent / "example_data"  # adjust if needed
 
 FILES = {
-    "EXAMPLE_DATA_GOOD_USE.csv": "Single-group NMR metabolomics demo (tidy-wide)",
+    "EXAMPLE_DATA_GOOD_USE.csv": "Four-group NMR metabolomics demo (tidy-wide)",
     "EXAMPLE_DATA_GOOD_2group.csv": "Two-group NMR metabolomics demo (tidy-wide)",
 }
 
@@ -68,7 +68,7 @@ for fname, description in FILES.items():
         continue
 
     with st.expander(f"🔍 Preview – {fname}  |  {description}", expanded=False):
-        st.dataframe(load_csv(fpath), use_container_width=True, height=220)
+        st.dataframe(load_csv(fpath), width="stretch", height=220)
 
     # Offer a download button (read file as bytes)
     with open(fpath, "rb") as file_bytes:
